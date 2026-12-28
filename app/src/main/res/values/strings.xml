@@ -1,0 +1,43 @@
+<resources>
+    <string name="app_name">EdgeTune G4</string>
+    <string name="nav_arena">Arena</string>
+    <string name="nav_roofline">Roofline</string>
+    <string name="nav_scripts">Playbook</string>
+    <string name="nav_telemetry">Telemetry</string>
+
+    <string name="cd_import_model">Import LiteRT-LM model file</string>
+    <string name="cd_run_race">Run three-way benchmark race</string>
+    <string name="cd_stop_inference">Stop active inference</string>
+    <string name="cd_copy_snippet">Copy configuration snippet</string>
+    <string name="cd_delete_run">Delete benchmark run</string>
+    <string name="cd_refresh_telemetry">Refresh device telemetry</string>
+    <string name="cd_apply_preset">Apply tuning preset</string>
+
+    <string name="badge_measured">MEASURED</string>
+    <string name="badge_estimated">ESTIMATED</string>
+    <string name="badge_no_run">NO RUN YET</string>
+    <string name="badge_beats_record">NEW RECORD</string>
+
+    <string name="target_cpu_label">CPU Record</string>
+    <string name="target_gpu_label">GPU Record</string>
+    <string name="import_prompt_title">Import Gemma 4 E2B (.litertlm)</string>
+    <string name="import_prompt_body">Select a 4-bit .litertlm model stored on your device (~2.58 GB). Model files stay private in app storage and never touch the cloud.</string>
+    <string name="btn_import_model">Select .litertlm</string>
+    <string name="btn_change_model">Change Model</string>
+    <string name="btn_run_single">Run Single</string>
+    <string name="btn_run_race">Run 3-Way Race</string>
+    <string name="btn_stop">Stop</string>
+    <string name="btn_copy">Copy</string>
+    <string name="btn_copied">Copied</string>
+    <string name="btn_apply">Apply</string>
+    <string name="btn_clear_prompt">Clear</string>
+    <string name="btn_delete">Delete</string>
+    <string name="btn_cancel">Cancel</string>
+    <string name="btn_refresh">Refresh</string>
+
+    <string name="empty_history_title">No measured runs yet</string>
+    <string name="empty_history_body">Import a Gemma 4 E2B .litertlm model and run a single backend or 3-way race in Arena to record real prefill, decode, TTFT, RAM, and thermal stats here.</string>
+    <string name="copied_snackbar">Copied to clipboard</string>
+    <string name="preset_applied_snackbar">Preset applied to Arena engine</string>
+    <string name="error_generic_model">Failed to load or run the model file.</string>
+</resources>

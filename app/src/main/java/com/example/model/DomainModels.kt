@@ -1,0 +1,169 @@
+package com.example.model
+
+enum class BackendMode(
+    val label: String,
+    val shortLabel: String,
+    val description: String
+) {
+    CPU(
+        label = "Tuned CPU",
+        shortLabel = "CPU",
+        description = "XNNPACK / YNNPACK on Cortex-A715 big cores"
+    ),
+    GPU(
+        label = "OpenCL GPU",
+        shortLabel = "GPU",
+        description = "Arm Mali-G615 MC6 OpenCL compute path"
+    ),
+    HYBRID(
+        label = "Hybrid Split",
+        shortLabel = "Hybrid",
+        description = "GPU prefill burst + tuned CPU decode handoff"
+    )
+}
+
+object RecordBaselines {
+    // Target Poco X6 Pro 5G records provided by the user
+    const val CPU_DECODE_TPS = 15.0
+    const val CPU_PREFILL_TPS = 150.0
+    const val GPU_DECODE_TPS = 10.0
+    const val GPU_PREFILL_TPS = 400.0
+
+    // Dimensity 8300-Ultra (MT6897) LPDDR5X-8533 physical specs
+    const val PEAK_BANDWIDTH_GBPS = 68.2
+    const val SUSTAINED_BANDWIDTH_GBPS = 50.0
+    const val L3_CACHE_MB = 4.0
+
+    // Gemma 4 E2B 4-bit LiteRT-LM architectural specs
+    const val TOTAL_PARAMS_B = 5.1
+    const val EFFECTIVE_ACTIVE_PARAMS_B = 2.3
+    const val DISK_SIZE_GB_EST = 2.58
+    const val TOTAL_LAYERS = 35
+    const val KV_SHARED_LAYERS = 20
+    const val SLIDING_WINDOW_TOKENS = 512
+    const val ACTIVE_WEIGHTS_GB_PER_TOK = 1.32
+}
+
+enum class EngineActivationType(val label: String, val bandwidthFactor: Double) {
+    AUTO("Auto", 1.0),
+    FLOAT16("FP16", 1.0),
+    INT16("INT16", 0.96),
+    INT8("INT8", 0.84),
+    FLOAT32("FP32", 1.38)
+}
+
+enum class SpeculativeMode(val label: String, val decodeMultiplier: Double) {
+    OFF("Off", 1.0),
+    ADAPTIVE("Adaptive", 1.32),
+    ON("On", 1.42)
+}
+
+data class TuningConfig(
+    val presetName: String = "Balanced Hybrid",
+    val preferredBackend: BackendMode = BackendMode.HYBRID,
+    val cpuThreads: Int = 4,
+    val maxContextTokens: Int = 2048,
+    val promptTokensModel: Int = 512,
+    val enableDiskCache: Boolean = true,
+    val enableSlidingWindowOpt: Boolean = true,
+    val enableYnnpack: Boolean = true,
+    val gpuUseIrModel: Boolean = true,
+    val filterKvChannels: Boolean = true,
+    val activationType: EngineActivationType = EngineActivationType.FLOAT16,
+    val speculativeMode: SpeculativeMode = SpeculativeMode.ADAPTIVE,
+    val speculativeLenience: Float = 0.0f,
+    val temperature: Float = 0.7f,
+    val topK: Int = 16,
+    val topP: Float = 0.9f
+)
+
+data class BackendEstimate(
+    val mode: BackendMode,
+    val prefillTps: Double,
+    val decodeTps: Double,
+    val ttftMs: Double,
+    val effectiveBandwidthGbps: Double,
+    val bandwidthEfficiencyPct: Double,
+    val arithmeticIntensity: Double,
+    val thermalRisk: String,
+    val note: String
+)
+
+data class RooflineReport(
+    val cpu: BackendEstimate,
+    val gpu: BackendEstimate,
+    val hybrid: BackendEstimate,
+    val theoreticalDecodeCeilingTps: Double,
+    val practicalDecodeCeilingTps: Double,
+    val kvCacheMb: Double,
+    val pleFootprintGb: Double
+)
+
+data class CoreClockInfo(
+    val coreIndex: Int,
+    val currentMhz: Int,
+    val maxMhz: Int,
+    val clusterLabel: String
+)
+
+data class HardwareSnapshot(
+    val deviceName: String = "",
+    val socModel: String = "",
+    val hardwareBoard: String = "",
+    val androidRelease: String = "",
+    val totalCores: Int = 0,
+    val cores: List<CoreClockInfo> = emptyList(),
+    val totalRamMb: Long = 0L,
+    val availableRamMb: Long = 0L,
+    val isLowMemory: Boolean = false,
+    val thermalStatusCode: Int = 0,
+    val thermalStatusLabel: String = "Unknown",
+    val batteryTempC: Float = 0f,
+    val hasOpenCl: Boolean = false,
+    val openClSource: String = "Not probed",
+    val hasVulkan13: Boolean = false,
+    val vulkanLabel: String = "Not probed",
+    val hasNeuroPilotNpu: Boolean = false,
+    val npuLabel: String = "Not detected",
+    val isPocoX6ProMatch: Boolean = false,
+    val sampledAtMs: Long = 0L
+)
+
+sealed interface ModelImportState {
+    data object Unloaded : ModelImportState
+    data class Importing(val fileName: String, val bytesCopied: Long, val totalBytes: Long) : ModelImportState
+    data class Ready(val fileName: String, val localPath: String, val sizeBytes: Long) : ModelImportState
+    data class Error(val message: String) : ModelImportState
+}
+
+enum class SlotRunPhase {
+    IDLE, LOADING_ENGINE, PREFILLING, DECODING, HANDOFF, DONE, ERROR, CANCELLED
+}
+
+data class RaceSlotState(
+    val mode: BackendMode,
+    val phase: SlotRunPhase = SlotRunPhase.IDLE,
+    val streamedText: String = "",
+    val prefillTps: Double? = null,
+    val decodeTps: Double? = null,
+    val ttftMs: Long? = null,
+    val loadTimeMs: Long? = null,
+    val handoffMs: Long? = null,
+    val generatedTokens: Int = 0,
+    val prefillTokensActual: Int? = null,
+    val ramDeltaMb: Long? = null,
+    val tempStartC: Float? = null,
+    val tempEndC: Float? = null,
+    val isNativeBenchmark: Boolean = false,
+    val nativeMarksSummary: String? = null,
+    val errorMessage: String? = null
+)
+
+data class BestRecords(
+    val bestCpuDecode: Double? = null,
+    val bestCpuPrefill: Double? = null,
+    val bestGpuDecode: Double? = null,
+    val bestGpuPrefill: Double? = null,
+    val bestHybridDecode: Double? = null,
+    val bestHybridPrefill: Double? = null
+)

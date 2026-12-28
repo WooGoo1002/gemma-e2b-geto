@@ -1,0 +1,803 @@
+package com.example.ui.screens
+
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Bolt
+import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.ErrorOutline
+import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.Memory
+import androidx.compose.material.icons.rounded.PlayArrow
+import androidx.compose.material.icons.rounded.Speed
+import androidx.compose.material.icons.rounded.Stop
+import androidx.compose.material.icons.rounded.SwapHoriz
+import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.FilledTonalButton
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.SegmentedButton
+import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.SingleChoiceSegmentedButtonRow
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.example.R
+import com.example.model.BackendMode
+import com.example.model.BestRecords
+import com.example.model.HardwareSnapshot
+import com.example.model.ModelImportState
+import com.example.model.RaceSlotState
+import com.example.model.RecordBaselines
+import com.example.model.SlotRunPhase
+import com.example.model.TuningConfig
+import com.example.ui.components.RecordTargetCard
+import com.example.ui.components.StatusPill
+import com.example.ui.components.backendAccent
+import com.example.ui.components.backendContainer
+import com.example.ui.components.backendOnContainer
+import com.example.ui.components.formatFileSize
+import com.example.ui.theme.MonoMetricLarge
+import com.example.ui.theme.MonoMetricMedium
+import com.example.ui.theme.MonoMetricSmall
+import com.example.ui.viewmodel.ArenaRunMode
+
+private val QUICK_BENCH_PROMPTS = listOf(
+    "Short Decode" to "List 5 concrete ways memory bandwidth limits mobile LLM token generation.",
+    "Long Prefill" to "Compare Cortex-A715 CPU clusters, Arm Mali-G615 GPU OpenCL execution, and MediaTek APU 780 acceleration for running a 4-bit quantized multimodal transformer on a smartphone with 12 GB LPDDR5X RAM. Explain prefill arithmetic intensity versus single-token decode latency, KV cache sharing across layers, sliding window attention, and thermal throttling limits in structured concise bullet points.",
+    "Code Burst" to "Write a minimal Kotlin function that computes moving average latency and tokens per second from timestamps."
+)
+
+@Composable
+fun ArenaScreen(
+    modelState: ModelImportState,
+    hardware: HardwareSnapshot,
+    bestRecords: BestRecords,
+    tuningConfig: TuningConfig,
+    arenaRunMode: ArenaRunMode,
+    promptText: String,
+    raceSlots: Map<BackendMode, RaceSlotState>,
+    isRunning: Boolean,
+    onPickModel: () -> Unit,
+    onRunModeChange: (ArenaRunMode) -> Unit,
+    onBackendSelect: (BackendMode) -> Unit,
+    onPromptChange: (String) -> Unit,
+    onStartRun: () -> Unit,
+    onStopRun: () -> Unit,
+    onOpenRoofline: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val colorScheme = MaterialTheme.colorScheme
+    val modelReady = modelState is ModelImportState.Ready
+
+    BoxWithConstraints(modifier = modifier.fillMaxSize()) {
+        val isWide = maxWidth >= 700.dp
+
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .widthIn(max = 1100.dp)
+                .align(Alignment.TopCenter),
+            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)
+        ) {
+            // Header
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "EdgeTune G4",
+                            style = MaterialTheme.typography.headlineSmall,
+                            color = colorScheme.onSurface
+                        )
+                        Text(
+                            text = if (hardware.isPocoX6ProMatch) {
+                                "Poco X6 Pro • Dimensity 8300-Ultra"
+                            } else {
+                                "${hardware.deviceName} • Target: Poco X6 Pro 5G"
+                            },
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                    StatusPill(
+                        text = "${String.format("%.1f", hardware.batteryTempC)}°C • ${hardware.thermalStatusLabel}",
+                        containerColor = if (hardware.thermalStatusCode >= 2) {
+                            colorScheme.errorContainer
+                        } else {
+                            colorScheme.surfaceContainerHighest
+                        },
+                        contentColor = if (hardware.thermalStatusCode >= 2) {
+                            colorScheme.onErrorContainer
+                        } else {
+                            colorScheme.onSurfaceVariant
+                        }
+                    )
+                }
+            }
+
+            // Record Tracker Strip
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    RecordTargetCard(
+                        title = stringResource(R.string.target_cpu_label),
+                        baselineDecode = RecordBaselines.CPU_DECODE_TPS,
+                        baselinePrefill = RecordBaselines.CPU_PREFILL_TPS,
+                        measuredDecode = bestRecords.bestCpuDecode,
+                        measuredPrefill = bestRecords.bestCpuPrefill,
+                        accentColor = colorScheme.secondary,
+                        modifier = Modifier.weight(1f)
+                    )
+                    RecordTargetCard(
+                        title = stringResource(R.string.target_gpu_label),
+                        baselineDecode = RecordBaselines.GPU_DECODE_TPS,
+                        baselinePrefill = RecordBaselines.GPU_PREFILL_TPS,
+                        measuredDecode = bestRecords.bestGpuDecode,
+                        measuredPrefill = bestRecords.bestGpuPrefill,
+                        accentColor = colorScheme.tertiary,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+
+            // Model Import Strip
+            item {
+                ModelImportCard(
+                    modelState = modelState,
+                    hardware = hardware,
+                    onPickModel = onPickModel
+                )
+            }
+
+            // Active Tuning Summary + Run Controls
+            item {
+                Surface(
+                    shape = MaterialTheme.shapes.large,
+                    color = colorScheme.surfaceContainerHigh,
+                    tonalElevation = 1.dp,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(
+                                    imageVector = Icons.Rounded.Tune,
+                                    contentDescription = null,
+                                    tint = colorScheme.primary,
+                                    modifier = Modifier.size(18.dp)
+                                )
+                                Text(
+                                    text = "${tuningConfig.cpuThreads}T • ${if (tuningConfig.enableYnnpack) "YNN" else "XNN"} • ${if (tuningConfig.gpuUseIrModel) "IR" else "Std"} • ${tuningConfig.activationType.label} • MTP:${tuningConfig.speculativeMode.label}",
+                                    style = MonoMetricSmall,
+                                    color = colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            FilledTonalButton(
+                                onClick = onOpenRoofline,
+                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                modifier = Modifier.testTag("open_tuning_button")
+                            ) {
+                                Text("Tune", style = MaterialTheme.typography.labelLarge)
+                            }
+                        }
+
+                        SingleChoiceSegmentedButtonRow(modifier = Modifier.fillMaxWidth()) {
+                            SegmentedButton(
+                                selected = arenaRunMode == ArenaRunMode.RACE_ALL_THREE,
+                                onClick = { onRunModeChange(ArenaRunMode.RACE_ALL_THREE) },
+                                shape = SegmentedButtonDefaults.itemShape(0, 2),
+                                icon = {
+                                    Icon(
+                                        Icons.Rounded.Speed,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                },
+                                modifier = Modifier.testTag("mode_race_button")
+                            ) {
+                                Text("3-Way Race")
+                            }
+                            SegmentedButton(
+                                selected = arenaRunMode == ArenaRunMode.SINGLE,
+                                onClick = { onRunModeChange(ArenaRunMode.SINGLE) },
+                                shape = SegmentedButtonDefaults.itemShape(1, 2),
+                                icon = {
+                                    Icon(
+                                        Icons.Rounded.Bolt,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(16.dp)
+                                    )
+                                },
+                                modifier = Modifier.testTag("mode_single_button")
+                            ) {
+                                Text("Single Backend")
+                            }
+                        }
+
+                        AnimatedVisibility(visible = arenaRunMode == ArenaRunMode.SINGLE) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                BackendMode.entries.forEach { mode ->
+                                    FilterChip(
+                                        selected = tuningConfig.preferredBackend == mode,
+                                        onClick = { onBackendSelect(mode) },
+                                        label = { Text(mode.shortLabel) },
+                                        modifier = Modifier.testTag("backend_chip_${mode.name.lowercase()}")
+                                    )
+                                }
+                            }
+                        }
+
+                        // Quick benchmark prompt chips
+                        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            items(QUICK_BENCH_PROMPTS) { (label, prompt) ->
+                                FilterChip(
+                                    selected = promptText == prompt,
+                                    onClick = { onPromptChange(prompt) },
+                                    label = { Text(label) }
+                                )
+                            }
+                        }
+
+                        OutlinedTextField(
+                            value = promptText,
+                            onValueChange = onPromptChange,
+                            label = { Text("Benchmark prompt") },
+                            minLines = 2,
+                            maxLines = 4,
+                            trailingIcon = {
+                                if (promptText.isNotEmpty()) {
+                                    IconButton(onClick = { onPromptChange("") }) {
+                                        Icon(
+                                            Icons.Rounded.DeleteSweep,
+                                            contentDescription = stringResource(R.string.btn_clear_prompt)
+                                        )
+                                    }
+                                }
+                            },
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .testTag("prompt_input")
+                        )
+
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            if (isRunning) {
+                                Button(
+                                    onClick = onStopRun,
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = colorScheme.error,
+                                        contentColor = colorScheme.onError
+                                    ),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(50.dp)
+                                        .testTag("stop_run_button")
+                                ) {
+                                    Icon(Icons.Rounded.Stop, contentDescription = null)
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(stringResource(R.string.btn_stop))
+                                }
+                            } else {
+                                Button(
+                                    onClick = onStartRun,
+                                    enabled = modelReady && promptText.isNotBlank(),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(50.dp)
+                                        .testTag("start_run_button")
+                                ) {
+                                    Icon(Icons.Rounded.PlayArrow, contentDescription = null)
+                                    Spacer(modifier = Modifier.width(6.dp))
+                                    Text(
+                                        if (arenaRunMode == ArenaRunMode.RACE_ALL_THREE) {
+                                            stringResource(R.string.btn_run_race)
+                                        } else {
+                                            "${stringResource(R.string.btn_run_single)} (${tuningConfig.preferredBackend.shortLabel})"
+                                        }
+                                    )
+                                }
+                            }
+                        }
+
+                        if (!modelReady) {
+                            Text(
+                                text = "Import a local .litertlm Gemma 4 E2B file above to run real on-device measurements. Roofline estimates remain available right now in the Roofline tab.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+            }
+
+            // Side-by-side 3-Way Results Section
+            item {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = "Live Backend Arena",
+                        style = MaterialTheme.typography.titleMedium,
+                        color = colorScheme.onSurface
+                    )
+                    Text(
+                        text = "Sequential execution prevents 12 GB OOM",
+                        style = MaterialTheme.typography.labelMedium,
+                        color = colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
+            item {
+                val modes = listOf(BackendMode.CPU, BackendMode.GPU, BackendMode.HYBRID)
+                if (isWide) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        modes.forEach { mode ->
+                            RaceSlotCard(
+                                slot = raceSlots[mode] ?: RaceSlotState(mode),
+                                cpuThreads = tuningConfig.cpuThreads,
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+                } else {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState()),
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        modes.forEach { mode ->
+                            RaceSlotCard(
+                                slot = raceSlots[mode] ?: RaceSlotState(mode),
+                                cpuThreads = tuningConfig.cpuThreads,
+                                modifier = Modifier.width(284.dp)
+                            )
+                        }
+                    }
+                }
+            }
+
+            item { Spacer(modifier = Modifier.height(8.dp)) }
+        }
+    }
+}
+
+@Composable
+private fun ModelImportCard(
+    modelState: ModelImportState,
+    hardware: HardwareSnapshot,
+    onPickModel: () -> Unit
+) {
+    val colorScheme = MaterialTheme.colorScheme
+    Surface(
+        shape = MaterialTheme.shapes.large,
+        color = when (modelState) {
+            is ModelImportState.Ready -> colorScheme.primaryContainer.copy(alpha = 0.55f)
+            is ModelImportState.Error -> colorScheme.errorContainer.copy(alpha = 0.7f)
+            else -> colorScheme.surfaceContainerHigh
+        },
+        tonalElevation = 1.dp,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            when (modelState) {
+                is ModelImportState.Unloaded -> {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Surface(
+                            shape = MaterialTheme.shapes.medium,
+                            color = colorScheme.primaryContainer,
+                            modifier = Modifier.size(44.dp)
+                        ) {
+                            Box(contentAlignment = Alignment.Center) {
+                                Icon(
+                                    Icons.Rounded.Memory,
+                                    contentDescription = null,
+                                    tint = colorScheme.onPrimaryContainer
+                                )
+                            }
+                        }
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = stringResource(R.string.import_prompt_title),
+                                style = MaterialTheme.typography.titleSmall,
+                                color = colorScheme.onSurface
+                            )
+                            Text(
+                                text = stringResource(R.string.import_prompt_body),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            StatusPill(
+                                text = if (hardware.hasOpenCl) "OpenCL OK" else "No OpenCL",
+                                containerColor = colorScheme.surfaceContainerHighest,
+                                contentColor = colorScheme.onSurfaceVariant
+                            )
+                            StatusPill(
+                                text = if (hardware.hasNeuroPilotNpu) "APU Ready" else "CPU/GPU",
+                                containerColor = colorScheme.surfaceContainerHighest,
+                                contentColor = colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Button(
+                            onClick = onPickModel,
+                            modifier = Modifier.testTag("import_model_button")
+                        ) {
+                            Icon(Icons.Rounded.FolderOpen, contentDescription = null, modifier = Modifier.size(18.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(stringResource(R.string.btn_import_model))
+                        }
+                    }
+                }
+
+                is ModelImportState.Importing -> {
+                    val progress = if (modelState.totalBytes > 0L) {
+                        (modelState.bytesCopied.toFloat() / modelState.totalBytes.toFloat()).coerceIn(0f, 1f)
+                    } else null
+                    Text(
+                        text = "Importing ${modelState.fileName}…",
+                        style = MaterialTheme.typography.titleSmall,
+                        color = colorScheme.onSurface
+                    )
+                    if (progress != null) {
+                        LinearProgressIndicator(
+                            progress = { progress },
+                            modifier = Modifier.fillMaxWidth()
+                        )
+                        Text(
+                            text = "${formatFileSize(modelState.bytesCopied)} / ${formatFileSize(modelState.totalBytes)}",
+                            style = MonoMetricSmall,
+                            color = colorScheme.onSurfaceVariant
+                        )
+                    } else {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    }
+                }
+
+                is ModelImportState.Ready -> {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(10.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                Icons.Rounded.CheckCircle,
+                                contentDescription = null,
+                                tint = colorScheme.primary
+                            )
+                            Column {
+                                Text(
+                                    text = modelState.fileName,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    color = colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = "${formatFileSize(modelState.sizeBytes)} • Local LiteRT-LM • OpenCL: ${if (hardware.hasOpenCl) "Yes" else "No"}",
+                                    style = MonoMetricSmall,
+                                    color = colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        OutlinedButton(
+                            onClick = onPickModel,
+                            modifier = Modifier.testTag("change_model_button")
+                        ) {
+                            Text(stringResource(R.string.btn_change_model))
+                        }
+                    }
+                }
+
+                is ModelImportState.Error -> {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(
+                            Icons.Rounded.ErrorOutline,
+                            contentDescription = null,
+                            tint = colorScheme.onErrorContainer
+                        )
+                        Text(
+                            text = modelState.message,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colorScheme.onErrorContainer,
+                            modifier = Modifier.weight(1f)
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = onPickModel,
+                        modifier = Modifier.testTag("retry_import_button")
+                    ) {
+                        Text(stringResource(R.string.btn_import_model))
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RaceSlotCard(
+    slot: RaceSlotState,
+    cpuThreads: Int,
+    modifier: Modifier = Modifier
+) {
+    val colorScheme = MaterialTheme.colorScheme
+    val accent = backendAccent(slot.mode, colorScheme)
+    val badgeBg = backendContainer(slot.mode, colorScheme)
+    val badgeFg = backendOnContainer(slot.mode, colorScheme)
+
+    val phaseText = when (slot.phase) {
+        SlotRunPhase.IDLE -> "READY"
+        SlotRunPhase.LOADING_ENGINE -> "LOADING"
+        SlotRunPhase.PREFILLING -> "PREFILLING"
+        SlotRunPhase.HANDOFF -> "HANDOFF"
+        SlotRunPhase.DECODING -> "DECODING"
+        SlotRunPhase.DONE -> if (slot.isNativeBenchmark) "NATIVE METRIC" else "WALL CLOCK"
+        SlotRunPhase.ERROR -> "ERROR"
+        SlotRunPhase.CANCELLED -> "CANCELLED"
+    }
+
+    val beatsTarget = when (slot.mode) {
+        BackendMode.CPU -> (slot.decodeTps ?: 0.0) > RecordBaselines.CPU_DECODE_TPS &&
+            (slot.prefillTps ?: 0.0) > RecordBaselines.CPU_PREFILL_TPS
+        BackendMode.GPU -> (slot.decodeTps ?: 0.0) > RecordBaselines.GPU_DECODE_TPS &&
+            (slot.prefillTps ?: 0.0) > RecordBaselines.GPU_PREFILL_TPS
+        BackendMode.HYBRID -> (slot.decodeTps ?: 0.0) > RecordBaselines.CPU_DECODE_TPS &&
+            (slot.prefillTps ?: 0.0) > RecordBaselines.GPU_PREFILL_TPS
+    }
+
+    Surface(
+        modifier = modifier,
+        shape = MaterialTheme.shapes.large,
+        color = colorScheme.surfaceContainerHigh,
+        tonalElevation = 1.dp
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    Icon(
+                        imageVector = when (slot.mode) {
+                            BackendMode.CPU -> Icons.Rounded.Memory
+                            BackendMode.GPU -> Icons.Rounded.Bolt
+                            BackendMode.HYBRID -> Icons.Rounded.SwapHoriz
+                        },
+                        contentDescription = null,
+                        tint = accent,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Text(
+                        text = slot.mode.label,
+                        style = MaterialTheme.typography.titleSmall,
+                        color = accent,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+                StatusPill(
+                    text = if (beatsTarget) "NEW RECORD" else phaseText,
+                    containerColor = if (beatsTarget) badgeBg else colorScheme.surfaceContainerHighest,
+                    contentColor = if (beatsTarget) badgeFg else colorScheme.onSurfaceVariant
+                )
+            }
+
+            if (slot.phase in setOf(
+                    SlotRunPhase.LOADING_ENGINE,
+                    SlotRunPhase.PREFILLING,
+                    SlotRunPhase.HANDOFF,
+                    SlotRunPhase.DECODING
+                )
+            ) {
+                LinearProgressIndicator(
+                    modifier = Modifier.fillMaxWidth(),
+                    color = accent
+                )
+            }
+
+            // Key Speed Readouts
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column {
+                    Text(
+                        text = "DECODE",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        text = slot.decodeTps?.let { String.format("%.1f", it) } ?: "--",
+                        style = MonoMetricLarge,
+                        color = colorScheme.onSurface
+                    )
+                    Text(
+                        text = "tok/s",
+                        style = MonoMetricSmall,
+                        color = colorScheme.onSurfaceVariant
+                    )
+                }
+                Column(horizontalAlignment = Alignment.End) {
+                    Text(
+                        text = "PREFILL",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        text = slot.prefillTps?.let { String.format("%.0f", it) } ?: "--",
+                        style = MonoMetricLarge,
+                        color = colorScheme.onSurface
+                    )
+                    Text(
+                        text = "tok/s",
+                        style = MonoMetricSmall,
+                        color = colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
+            // Secondary telemetry row
+            Surface(
+                shape = MaterialTheme.shapes.small,
+                color = colorScheme.surfaceContainer
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "TTFT ${slot.ttftMs?.let { "${it}ms" } ?: "--"}",
+                        style = MonoMetricSmall,
+                        color = colorScheme.onSurfaceVariant
+                    )
+                    Text(
+                        text = when {
+                            slot.handoffMs != null -> "Swap ${slot.handoffMs}ms"
+                            slot.loadTimeMs != null -> "Load ${slot.loadTimeMs}ms"
+                            else -> if (slot.mode == BackendMode.GPU) "OpenCL" else "${cpuThreads}T"
+                        },
+                        style = MonoMetricSmall,
+                        color = colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
+            if (!slot.nativeMarksSummary.isNullOrBlank()) {
+                Text(
+                    text = slot.nativeMarksSummary,
+                    style = MonoMetricSmall,
+                    color = accent,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+
+            // Output / error box
+            Surface(
+                shape = MaterialTheme.shapes.small,
+                color = colorScheme.surface,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(108.dp)
+            ) {
+                Box(modifier = Modifier.padding(10.dp)) {
+                    val body = when {
+                        slot.errorMessage != null -> slot.errorMessage
+                        slot.streamedText.isNotEmpty() -> slot.streamedText
+                        slot.phase == SlotRunPhase.IDLE -> slot.mode.description
+                        slot.phase == SlotRunPhase.LOADING_ENGINE -> "Initializing LiteRT-LM weights…"
+                        slot.phase == SlotRunPhase.PREFILLING -> "Running prompt prefill burst…"
+                        slot.phase == SlotRunPhase.HANDOFF -> "Switching GPU -> CPU engine…"
+                        else -> "Waiting for tokens…"
+                    }
+                    Text(
+                        text = body,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (slot.errorMessage != null) {
+                            colorScheme.error
+                        } else {
+                            colorScheme.onSurfaceVariant
+                        },
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+            }
+        }
+    }
+}

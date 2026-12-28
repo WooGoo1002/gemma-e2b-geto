@@ -1,0 +1,473 @@
+package com.example.ui.screens
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.items
+import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Assessment
+import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.Memory
+import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Thermostat
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import com.example.R
+import com.example.data.local.BenchmarkRun
+import com.example.model.BackendMode
+import com.example.model.HardwareSnapshot
+import com.example.ui.components.StatusPill
+import com.example.ui.components.backendAccent
+import com.example.ui.components.backendContainer
+import com.example.ui.components.backendOnContainer
+import com.example.ui.theme.MonoMetricMedium
+import com.example.ui.theme.MonoMetricSmall
+import com.example.ui.viewmodel.HistoryFilter
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
+
+@Composable
+fun TelemetryScreen(
+    hardware: HardwareSnapshot,
+    runs: List<BenchmarkRun>,
+    activeFilter: HistoryFilter,
+    onFilterChange: (HistoryFilter) -> Unit,
+    onRefreshTelemetry: () -> Unit,
+    onDeleteRun: (Long) -> Unit,
+    onClearAllRuns: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val colorScheme = MaterialTheme.colorScheme
+    var confirmClearAll by remember { mutableStateOf(false) }
+
+    val filteredRuns = remember(runs, activeFilter) {
+        when (activeFilter) {
+            HistoryFilter.ALL -> runs
+            HistoryFilter.CPU -> runs.filter { it.backendMode == "CPU" }
+            HistoryFilter.GPU -> runs.filter { it.backendMode == "GPU" }
+            HistoryFilter.HYBRID -> runs.filter { it.backendMode == "HYBRID" }
+            HistoryFilter.RECORDS -> runs.filter { it.beatsCpuRecord || it.beatsGpuRecord }
+        }
+    }
+
+    LazyColumn(
+        modifier = modifier
+            .fillMaxSize()
+            .widthIn(max = 1000.dp),
+        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Telemetry & Logs",
+                        style = MaterialTheme.typography.headlineSmall,
+                        color = colorScheme.onSurface
+                    )
+                    Text(
+                        text = "${hardware.deviceName} • ${hardware.androidRelease}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colorScheme.onSurfaceVariant,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                }
+                IconButton(
+                    onClick = onRefreshTelemetry,
+                    modifier = Modifier.testTag("refresh_telemetry_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Refresh,
+                        contentDescription = stringResource(R.string.cd_refresh_telemetry),
+                        tint = colorScheme.primary
+                    )
+                }
+            }
+        }
+
+        // Live SoC & Runtime Probe Card
+        item {
+            Surface(
+                shape = MaterialTheme.shapes.large,
+                color = colorScheme.surfaceContainerHigh,
+                tonalElevation = 1.dp,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(Icons.Rounded.Memory, contentDescription = null, tint = colorScheme.primary)
+                            Spacer(modifier = Modifier.width(8.dp))
+                            Text(
+                                text = "Live Silicon Probe",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = colorScheme.onSurface
+                            )
+                        }
+                        StatusPill(
+                            text = if (hardware.isPocoX6ProMatch) "TARGET SOC" else "HOST DEVICE",
+                            containerColor = colorScheme.primaryContainer,
+                            contentColor = colorScheme.onPrimaryContainer
+                        )
+                    }
+
+                    ProbeMetricRow("SoC / Board", "${hardware.socModel} (${hardware.hardwareBoard})")
+                    ProbeMetricRow("OpenCL GPU", if (hardware.hasOpenCl) "Available (${hardware.openClSource})" else "Not detected")
+                    ProbeMetricRow("Vulkan", hardware.vulkanLabel)
+                    ProbeMetricRow("MediaTek APU 780", hardware.npuLabel)
+
+                    // RAM pressure bar
+                    val usedRamMb = (hardware.totalRamMb - hardware.availableRamMb).coerceAtLeast(0L)
+                    val ramFraction = if (hardware.totalRamMb > 0L) {
+                        (usedRamMb.toFloat() / hardware.totalRamMb.toFloat()).coerceIn(0f, 1f)
+                    } else 0f
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text("System RAM Used", style = MaterialTheme.typography.labelLarge, color = colorScheme.onSurface)
+                            Text(
+                                "${usedRamMb / 1024} / ${hardware.totalRamMb / 1024} GB (${hardware.availableRamMb} MB free)",
+                                style = MonoMetricSmall,
+                                color = if (hardware.isLowMemory) colorScheme.error else colorScheme.onSurfaceVariant
+                            )
+                        }
+                        LinearProgressIndicator(
+                            progress = { ramFraction },
+                            modifier = Modifier.fillMaxWidth(),
+                            color = if (hardware.isLowMemory) colorScheme.error else colorScheme.primary
+                        )
+                    }
+
+                    // Thermal readout
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Icon(
+                                Icons.Rounded.Thermostat,
+                                contentDescription = null,
+                                tint = if (hardware.thermalStatusCode >= 2) colorScheme.error else colorScheme.tertiary,
+                                modifier = Modifier.size(18.dp)
+                            )
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                "Thermal: ${hardware.thermalStatusLabel}",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = colorScheme.onSurface
+                            )
+                        }
+                        Text(
+                            text = "${String.format("%.1f", hardware.batteryTempC)} °C",
+                            style = MonoMetricMedium,
+                            color = colorScheme.onSurface
+                        )
+                    }
+
+                    // CPU core clocks grid
+                    if (hardware.cores.isNotEmpty()) {
+                        Text(
+                            text = "CPU Cluster Clocks (${hardware.totalCores} cores)",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = colorScheme.onSurface
+                        )
+                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                            hardware.cores.chunked(2).forEach { pair ->
+                                Row(
+                                    modifier = Modifier.fillMaxWidth(),
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    pair.forEach { core ->
+                                        Surface(
+                                            shape = MaterialTheme.shapes.small,
+                                            color = colorScheme.surfaceContainer,
+                                            modifier = Modifier.weight(1f)
+                                        ) {
+                                            Row(
+                                                modifier = Modifier
+                                                    .fillMaxWidth()
+                                                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                                                horizontalArrangement = Arrangement.SpaceBetween
+                                            ) {
+                                                Text(
+                                                    text = "C${core.coreIndex} ${core.clusterLabel}",
+                                                    style = MaterialTheme.typography.labelMedium,
+                                                    color = colorScheme.onSurfaceVariant
+                                                )
+                                                Text(
+                                                    text = if (core.currentMhz > 0) "${core.currentMhz} MHz" else "n/a",
+                                                    style = MonoMetricSmall,
+                                                    color = colorScheme.onSurface
+                                                )
+                                            }
+                                        }
+                                    }
+                                    if (pair.size == 1) Spacer(modifier = Modifier.weight(1f))
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Measured Benchmark History Header
+        item {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = "Measured Runs (${runs.size})",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = colorScheme.onSurface
+                )
+                if (runs.isNotEmpty()) {
+                    TextButton(
+                        onClick = { confirmClearAll = true },
+                        modifier = Modifier.testTag("clear_history_button")
+                    ) {
+                        Icon(Icons.Rounded.DeleteSweep, contentDescription = null, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Clear")
+                    }
+                }
+            }
+        }
+
+        item {
+            LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(HistoryFilter.entries) { filter ->
+                    FilterChip(
+                        selected = activeFilter == filter,
+                        onClick = { onFilterChange(filter) },
+                        label = { Text(filter.label) },
+                        modifier = Modifier.testTag("filter_chip_${filter.name.lowercase()}")
+                    )
+                }
+            }
+        }
+
+        if (filteredRuns.isEmpty()) {
+            item {
+                Surface(
+                    shape = MaterialTheme.shapes.large,
+                    color = colorScheme.surfaceContainerHigh,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(28.dp),
+                        horizontalAlignment = Alignment.CenterHorizontally,
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Box(contentAlignment = Alignment.Center) {
+                            Icon(
+                                imageVector = Icons.Rounded.Assessment,
+                                contentDescription = null,
+                                tint = colorScheme.primary,
+                                modifier = Modifier.size(40.dp)
+                            )
+                        }
+                        Text(
+                            text = stringResource(R.string.empty_history_title),
+                            style = MaterialTheme.typography.titleMedium,
+                            color = colorScheme.onSurface
+                        )
+                        Text(
+                            text = stringResource(R.string.empty_history_body),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+        } else {
+            items(filteredRuns, key = { it.id }) { run ->
+                RunHistoryCard(run = run, onDelete = { onDeleteRun(run.id) })
+            }
+        }
+
+        item { Spacer(modifier = Modifier.height(8.dp)) }
+    }
+
+    if (confirmClearAll) {
+        AlertDialog(
+            onDismissRequest = { confirmClearAll = false },
+            title = { Text("Clear all benchmark logs?") },
+            text = { Text("This deletes all locally stored measured runs from this device.") },
+            confirmButton = {
+                TextButton(
+                    onClick = {
+                        onClearAllRuns()
+                        confirmClearAll = false
+                    }
+                ) {
+                    Text(stringResource(R.string.btn_delete), color = colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { confirmClearAll = false }) {
+                    Text(stringResource(R.string.btn_cancel))
+                }
+            }
+        )
+    }
+}
+
+@Composable
+private fun ProbeMetricRow(label: String, value: String) {
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Text(label, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(
+            value,
+            style = MonoMetricSmall,
+            color = MaterialTheme.colorScheme.onSurface,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+private fun RunHistoryCard(
+    run: BenchmarkRun,
+    onDelete: () -> Unit
+) {
+    val colorScheme = MaterialTheme.colorScheme
+    val mode = runCatching { BackendMode.valueOf(run.backendMode) }.getOrDefault(BackendMode.CPU)
+    val accent = backendAccent(mode, colorScheme)
+    val dateStr = remember(run.timestampMs) {
+        SimpleDateFormat("MMM d, HH:mm", Locale.getDefault()).format(Date(run.timestampMs))
+    }
+
+    Surface(
+        shape = MaterialTheme.shapes.large,
+        color = colorScheme.surfaceContainerHigh,
+        tonalElevation = 1.dp,
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = mode.label,
+                        style = MaterialTheme.typography.titleSmall,
+                        color = accent,
+                        fontWeight = FontWeight.Bold
+                    )
+                    if (run.beatsCpuRecord || run.beatsGpuRecord) {
+                        StatusPill(
+                            text = "BEATS REC",
+                            containerColor = backendContainer(mode, colorScheme),
+                            contentColor = backendOnContainer(mode, colorScheme)
+                        )
+                    }
+                    StatusPill(
+                        text = if (run.isNativeBenchmark) "NATIVE" else "WALL",
+                        containerColor = colorScheme.surfaceContainerHighest,
+                        contentColor = colorScheme.onSurfaceVariant
+                    )
+                }
+                IconButton(onClick = onDelete) {
+                    Icon(
+                        imageVector = Icons.Rounded.Delete,
+                        contentDescription = stringResource(R.string.cd_delete_run),
+                        tint = colorScheme.onSurfaceVariant
+                    )
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Text(
+                    text = "Dec ${String.format("%.1f", run.decodeTps)} t/s",
+                    style = MonoMetricMedium,
+                    color = colorScheme.onSurface
+                )
+                Text(
+                    text = "Pre ${String.format("%.0f", run.prefillTps)} t/s",
+                    style = MonoMetricMedium,
+                    color = colorScheme.onSurface
+                )
+                Text(
+                    text = "TTFT ${run.ttftMs}ms",
+                    style = MonoMetricSmall,
+                    color = colorScheme.onSurfaceVariant
+                )
+            }
+
+            Text(
+                text = "${run.cpuThreads}T • ${run.maxContextTokens} ctx • RAM +${run.ramDeltaMb} MB • ${String.format("%.1f", run.tempStartC)}→${String.format("%.1f", run.tempEndC)}°C • $dateStr",
+                style = MonoMetricSmall,
+                color = colorScheme.onSurfaceVariant
+            )
+        }
+    }
+}
