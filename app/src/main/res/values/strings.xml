@@ -1,9 +1,17 @@
 <resources>
     <string name="app_name">EdgeTune G4</string>
+    <string name="nav_chat">Chat</string>
     <string name="nav_arena">Arena</string>
     <string name="nav_roofline">Roofline</string>
     <string name="nav_scripts">Playbook</string>
     <string name="nav_telemetry">Telemetry</string>
+
+    <string name="cd_send_message">Send message</string>
+    <string name="cd_new_chat">Start new chat</string>
+    <string name="cd_copy_message">Copy assistant reply</string>
+    <string name="chat_placeholder">Message Gemma 4 E2B…</string>
+    <string name="chat_empty_title">Gemma 4 E2B On-Device</string>
+    <string name="chat_empty_subtitle">Private, offline multi-turn chat running locally on your device via tuned LiteRT-LM.</string>
 
     <string name="cd_import_model">Import LiteRT-LM model file</string>
     <string name="cd_run_race">Run three-way benchmark race</string>
@@ -39,5 +47,9 @@
     <string name="empty_history_body">Import a Gemma 4 E2B .litertlm model and run a single backend or 3-way race in Arena to record real prefill, decode, TTFT, RAM, and thermal stats here.</string>
     <string name="copied_snackbar">Copied to clipboard</string>
     <string name="preset_applied_snackbar">Preset applied to Arena engine</string>
+    <string name="gpu_applied_snackbar">Winning GPU config applied to Chat &amp; Arena</string>
+    <string name="gpu_cache_cleared_snackbar">OpenCL shader cache cleared</string>
+    <string name="btn_gpu_autotune">Auto-Tune GPU</string>
+    <string name="btn_clear_cache">Clear Cache</string>
     <string name="error_generic_model">Failed to load or run the model file.</string>
 </resources>

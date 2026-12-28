@@ -67,11 +67,15 @@ data class TuningConfig(
     val enableDiskCache: Boolean = true,
     val enableSlidingWindowOpt: Boolean = true,
     val enableYnnpack: Boolean = true,
-    val gpuUseIrModel: Boolean = true,
-    val filterKvChannels: Boolean = true,
-    val activationType: EngineActivationType = EngineActivationType.FLOAT16,
-    val speculativeMode: SpeculativeMode = SpeculativeMode.ADAPTIVE,
+    val gpuUseIrModel: Boolean = false,
+    val filterKvChannels: Boolean = false,
+    val activationType: EngineActivationType = EngineActivationType.AUTO,
+    val speculativeMode: SpeculativeMode = SpeculativeMode.OFF,
     val speculativeLenience: Float = 0.0f,
+    val boostWorkerPriority: Boolean = true,
+    val useRawSessionPath: Boolean = false,
+    val benchmarkPrefillTokens: Int = 512,
+    val benchmarkDecodeTokens: Int = 128,
     val temperature: Float = 0.7f,
     val topK: Int = 16,
     val topP: Float = 0.9f
@@ -166,4 +170,67 @@ data class BestRecords(
     val bestGpuPrefill: Double? = null,
     val bestHybridDecode: Double? = null,
     val bestHybridPrefill: Double? = null
+)
+
+enum class ChatRole { USER, ASSISTANT }
+
+data class ChatMessage(
+    val id: Long,
+    val role: ChatRole,
+    val text: String,
+    val isStreaming: Boolean = false,
+    val backendMode: BackendMode? = null,
+    val decodeTps: Double? = null,
+    val prefillTps: Double? = null,
+    val ttftMs: Long? = null,
+    val isError: Boolean = false
+)
+
+data class ModelDiagnostics(
+    val modelType: String = "LLM",
+    val maxContextTokens: Int = 0,
+    val isDynamicContext: Boolean = false,
+    val hasSpeculativeSupport: Boolean = false,
+    val supportsThinking: Boolean = false,
+    val supportsFunctionCalling: Boolean = false,
+    val minRuntimeVersion: String = "",
+    val supportedTextBackends: List<String> = emptyList(),
+    val gpuCacheSizeMb: Double = 0.0
+)
+
+enum class GpuTuneStatus {
+    PENDING, RUNNING, DONE, ERROR, SKIPPED
+}
+
+data class GpuTuneCandidate(
+    val id: String,
+    val label: String,
+    val detail: String,
+    val gpuUseIrModel: Boolean,
+    val activationType: EngineActivationType,
+    val speculativeMode: SpeculativeMode,
+    val filterKvChannels: Boolean,
+    val maxContextTokens: Int,
+    val useGreedySampler: Boolean = true,
+    val status: GpuTuneStatus = GpuTuneStatus.PENDING,
+    val prefillTps: Double? = null,
+    val decodeTps: Double? = null,
+    val ttftMs: Long? = null,
+    val initMs: Long? = null,
+    val ramDeltaMb: Long? = null,
+    val tempDeltaC: Float? = null,
+    val marksSummary: String? = null,
+    val isNativeBenchmark: Boolean = false,
+    val errorMessage: String? = null
+)
+
+data class GpuAutoTuneState(
+    val isRunning: Boolean = false,
+    val progressLabel: String = "",
+    val completedCount: Int = 0,
+    val totalCount: Int = 0,
+    val prefillTokensUsed: Int = 512,
+    val candidates: List<GpuTuneCandidate> = emptyList(),
+    val bestPrefillId: String? = null,
+    val bestDecodeId: String? = null
 )

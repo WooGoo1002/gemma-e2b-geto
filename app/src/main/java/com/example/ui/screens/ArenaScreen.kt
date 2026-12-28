@@ -58,12 +58,16 @@ import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.model.BackendMode
 import com.example.model.BestRecords
+import com.example.model.GpuAutoTuneState
+import com.example.model.GpuTuneCandidate
 import com.example.model.HardwareSnapshot
+import com.example.model.ModelDiagnostics
 import com.example.model.ModelImportState
 import com.example.model.RaceSlotState
 import com.example.model.RecordBaselines
 import com.example.model.SlotRunPhase
 import com.example.model.TuningConfig
+import com.example.ui.components.GpuLabCard
 import com.example.ui.components.RecordTargetCard
 import com.example.ui.components.StatusPill
 import com.example.ui.components.backendAccent
@@ -98,6 +102,15 @@ fun ArenaScreen(
     onStartRun: () -> Unit,
     onStopRun: () -> Unit,
     onOpenRoofline: () -> Unit,
+    modelDiagnostics: ModelDiagnostics?,
+    gpuAutoTuneState: GpuAutoTuneState,
+    onPrefillTokensChange: (Int) -> Unit,
+    onToggleRawSession: () -> Unit,
+    onToggleBoostPriority: () -> Unit,
+    onStartGpuAutoTune: () -> Unit,
+    onStopGpuAutoTune: () -> Unit,
+    onApplyGpuCandidate: (GpuTuneCandidate) -> Unit,
+    onClearGpuCache: () -> Unit,
     modifier: Modifier = Modifier
 ) {
     val colorScheme = MaterialTheme.colorScheme
@@ -368,6 +381,23 @@ fun ArenaScreen(
                         }
                     }
                 }
+            }
+
+            // Deep GPU Lab (OpenCL sweep + ModelInfo + Raw Session)
+            item {
+                GpuLabCard(
+                    modelReady = modelReady,
+                    diagnostics = modelDiagnostics,
+                    tuningConfig = tuningConfig,
+                    tuneState = gpuAutoTuneState,
+                    onPrefillTokensChange = onPrefillTokensChange,
+                    onToggleRawSession = onToggleRawSession,
+                    onToggleBoostPriority = onToggleBoostPriority,
+                    onStartAutoTune = onStartGpuAutoTune,
+                    onStopAutoTune = onStopGpuAutoTune,
+                    onApplyCandidate = onApplyGpuCandidate,
+                    onClearCache = onClearGpuCache
+                )
             }
 
             // Side-by-side 3-Way Results Section

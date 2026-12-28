@@ -13,7 +13,13 @@ import com.example.engine.InferenceResult
 import com.example.engine.LiteRtLmRunner
 import com.example.model.BackendMode
 import com.example.model.BestRecords
+import com.example.model.ChatMessage
+import com.example.model.ChatRole
+import com.example.model.GpuAutoTuneState
+import com.example.model.GpuTuneCandidate
+import com.example.model.GpuTuneStatus
 import com.example.model.HardwareSnapshot
+import com.example.model.ModelDiagnostics
 import com.example.model.ModelImportState
 import com.example.model.RaceSlotState
 import com.example.model.RecordBaselines
@@ -110,6 +116,31 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
     private val _historyFilter = MutableStateFlow(HistoryFilter.ALL)
     val historyFilter: StateFlow<HistoryFilter> = _historyFilter.asStateFlow()
 
+    private val _chatMessages = MutableStateFlow<List<ChatMessage>>(emptyList())
+    val chatMessages: StateFlow<List<ChatMessage>> = _chatMessages.asStateFlow()
+
+    private val _chatDraft = MutableStateFlow("")
+    val chatDraft: StateFlow<String> = _chatDraft.asStateFlow()
+
+    private val _chatBackend = MutableStateFlow(BackendMode.CPU)
+    val chatBackend: StateFlow<BackendMode> = _chatBackend.asStateFlow()
+
+    private val _isChatStreaming = MutableStateFlow(false)
+    val isChatStreaming: StateFlow<Boolean> = _isChatStreaming.asStateFlow()
+
+    private val _chatLoadingEngine = MutableStateFlow(false)
+    val chatLoadingEngine: StateFlow<Boolean> = _chatLoadingEngine.asStateFlow()
+
+    private val _modelDiagnostics = MutableStateFlow<ModelDiagnostics?>(null)
+    val modelDiagnostics: StateFlow<ModelDiagnostics?> = _modelDiagnostics.asStateFlow()
+
+    private val _gpuAutoTuneState = MutableStateFlow(GpuAutoTuneState())
+    val gpuAutoTuneState: StateFlow<GpuAutoTuneState> = _gpuAutoTuneState.asStateFlow()
+
+    private var activeChatJob: Job? = null
+    private var activeGpuTuneJob: Job? = null
+    private var nextChatId = 1L
+
     init {
         viewModelScope.launch {
             repository.seedBuiltInPresetsIfNeeded()
@@ -120,6 +151,17 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
                 localPath = existing.localPath,
                 sizeBytes = existing.sizeBytes
             )
+            refreshModelDiagnostics(existing.localPath)
+        }
+    }
+
+    fun refreshModelDiagnostics(modelPath: String? = (_modelState.value as? ModelImportState.Ready)?.localPath) {
+        if (modelPath == null) {
+            _modelDiagnostics.value = null
+            return
+        }
+        viewModelScope.launch {
+            _modelDiagnostics.value = runner.inspectModel(modelPath)
         }
     }
 
@@ -189,6 +231,8 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
 
     fun importModel(uri: Uri) {
         cancelInference()
+        stopChat()
+        viewModelScope.launch { runner.closeChatSession() }
         activeImportJob?.cancel()
         activeImportJob = viewModelScope.launch {
             _modelState.value = ModelImportState.Importing("Reading document…", 0L, -1L)
@@ -201,6 +245,7 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
                     localPath = info.localPath,
                     sizeBytes = info.sizeBytes
                 )
+                refreshModelDiagnostics(info.localPath)
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -217,6 +262,8 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
         if (prompt.isEmpty()) return
 
         cancelInference()
+        stopGpuAutoTune()
+        stopChat()
         val config = _tuningConfig.value
         val targets = if (_arenaRunMode.value == ArenaRunMode.RACE_ALL_THREE) {
             listOf(BackendMode.CPU, BackendMode.GPU, BackendMode.HYBRID)
@@ -309,6 +356,265 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch { repository.clearAllRuns() }
     }
 
+    fun setBenchmarkPrefillTokens(tokens: Int) {
+        _tuningConfig.update { it.copy(benchmarkPrefillTokens = tokens) }
+    }
+
+    fun clearGpuShaderCache() {
+        stopGpuAutoTune()
+        stopChat()
+        viewModelScope.launch {
+            runner.clearGpuCaches()
+            refreshModelDiagnostics()
+        }
+    }
+
+    fun applyGpuCandidate(candidate: GpuTuneCandidate) {
+        _tuningConfig.update { current ->
+            current.copy(
+                presetName = "GPU: ${candidate.label}",
+                preferredBackend = BackendMode.GPU,
+                gpuUseIrModel = candidate.gpuUseIrModel,
+                activationType = candidate.activationType,
+                speculativeMode = candidate.speculativeMode,
+                filterKvChannels = candidate.filterKvChannels,
+                maxContextTokens = candidate.maxContextTokens,
+                boostWorkerPriority = true
+            )
+        }
+    }
+
+    fun stopGpuAutoTune() {
+        activeGpuTuneJob?.cancel()
+        activeGpuTuneJob = null
+        _gpuAutoTuneState.update { state ->
+            if (!state.isRunning) state
+            else state.copy(
+                isRunning = false,
+                progressLabel = "Stopped",
+                candidates = state.candidates.map {
+                    if (it.status == GpuTuneStatus.RUNNING) it.copy(status = GpuTuneStatus.SKIPPED) else it
+                }
+            )
+        }
+    }
+
+    fun startGpuAutoTune() {
+        val ready = _modelState.value as? ModelImportState.Ready ?: return
+        cancelInference()
+        stopChat()
+        stopGpuAutoTune()
+
+        val baseConfig = _tuningConfig.value
+        val prefillTokens = baseConfig.benchmarkPrefillTokens
+        val decodeTokens = baseConfig.benchmarkDecodeTokens
+        val hasSpec = _modelDiagnostics.value?.hasSpeculativeSupport ?: false
+        val initialCandidates = runner.buildGpuTuneCandidates(
+            baseConfig = baseConfig,
+            prefillTokens = prefillTokens,
+            decodeTokens = decodeTokens,
+            hasSpeculativeSupport = hasSpec
+        )
+
+        _gpuAutoTuneState.value = GpuAutoTuneState(
+            isRunning = true,
+            progressLabel = "Preparing OpenCL sweep (${prefillTokens}p / ${decodeTokens}d)…",
+            completedCount = 0,
+            totalCount = initialCandidates.size,
+            prefillTokensUsed = prefillTokens,
+            candidates = initialCandidates
+        )
+
+        activeGpuTuneJob = viewModelScope.launch {
+            try {
+                val results = initialCandidates.toMutableList()
+                for (index in results.indices) {
+                    val cand = results[index]
+                    results[index] = cand.copy(status = GpuTuneStatus.RUNNING)
+                    _gpuAutoTuneState.update {
+                        it.copy(
+                            progressLabel = "Testing ${cand.label} (${index + 1}/${results.size})…",
+                            candidates = results.toList()
+                        )
+                    }
+                    refreshTelemetry()
+                    try {
+                        val res = runner.runSingleGpuCandidate(
+                            modelPath = ready.localPath,
+                            candidate = cand,
+                            baseConfig = baseConfig,
+                            prefillTokens = prefillTokens,
+                            decodeTokens = decodeTokens
+                        )
+                        val updated = cand.copy(
+                            status = GpuTuneStatus.DONE,
+                            prefillTps = res.prefillTps,
+                            decodeTps = res.decodeTps,
+                            ttftMs = res.ttftMs,
+                            initMs = res.loadTimeMs,
+                            ramDeltaMb = res.ramDeltaMb,
+                            tempDeltaC = res.tempEndC - res.tempStartC,
+                            marksSummary = res.nativeMarksSummary,
+                            isNativeBenchmark = res.isNativeBenchmark
+                        )
+                        results[index] = updated
+                        persistResult(
+                            ready,
+                            baseConfig.copy(
+                                gpuUseIrModel = cand.gpuUseIrModel,
+                                activationType = cand.activationType,
+                                speculativeMode = cand.speculativeMode,
+                                filterKvChannels = cand.filterKvChannels,
+                                maxContextTokens = cand.maxContextTokens
+                            ),
+                            res
+                        )
+                    } catch (e: CancellationException) {
+                        results[index] = cand.copy(status = GpuTuneStatus.SKIPPED)
+                        throw e
+                    } catch (e: Exception) {
+                        results[index] = cand.copy(
+                            status = GpuTuneStatus.ERROR,
+                            errorMessage = e.localizedMessage ?: "GPU candidate failed"
+                        )
+                    }
+
+                    val bestPrefill = results
+                        .filter { it.status == GpuTuneStatus.DONE && (it.prefillTps ?: 0.0) > 0.0 }
+                        .maxByOrNull { it.prefillTps ?: 0.0 }?.id
+                    val bestDecode = results
+                        .filter { it.status == GpuTuneStatus.DONE && (it.decodeTps ?: 0.0) > 0.0 }
+                        .maxByOrNull { it.decodeTps ?: 0.0 }?.id
+
+                    _gpuAutoTuneState.update {
+                        it.copy(
+                            completedCount = index + 1,
+                            candidates = results.toList(),
+                            bestPrefillId = bestPrefill,
+                            bestDecodeId = bestDecode
+                        )
+                    }
+                }
+                _gpuAutoTuneState.update {
+                    it.copy(
+                        isRunning = false,
+                        progressLabel = "Sweep complete • tap Apply on the winning config"
+                    )
+                }
+            } finally {
+                _gpuAutoTuneState.update { it.copy(isRunning = false) }
+                refreshModelDiagnostics(ready.localPath)
+                refreshTelemetry()
+            }
+        }
+    }
+
+    fun setChatDraft(text: String) {
+        _chatDraft.value = text
+    }
+
+    fun setChatBackend(mode: BackendMode) {
+        if (_chatBackend.value == mode) return
+        stopChat()
+        _chatBackend.value = mode
+        viewModelScope.launch { runner.closeChatSession() }
+    }
+
+    fun startNewChat() {
+        stopChat()
+        _chatMessages.value = emptyList()
+        viewModelScope.launch { runner.closeChatSession() }
+    }
+
+    fun stopChat() {
+        activeChatJob?.cancel()
+        activeChatJob = null
+        _isChatStreaming.value = false
+        _chatLoadingEngine.value = false
+        _chatMessages.update { list ->
+            list.map { msg -> if (msg.isStreaming) msg.copy(isStreaming = false) else msg }
+        }
+    }
+
+    fun sendChatMessage(overrideText: String? = null) {
+        val ready = _modelState.value as? ModelImportState.Ready ?: return
+        val text = (overrideText ?: _chatDraft.value).trim()
+        if (text.isEmpty() || _isChatStreaming.value) return
+
+        cancelInference()
+        stopGpuAutoTune()
+        _chatDraft.value = ""
+        val backend = _chatBackend.value
+        val config = _tuningConfig.value
+        val userMsg = ChatMessage(id = nextChatId++, role = ChatRole.USER, text = text)
+        val assistantId = nextChatId++
+        val assistantMsg = ChatMessage(
+            id = assistantId,
+            role = ChatRole.ASSISTANT,
+            text = "",
+            isStreaming = true,
+            backendMode = backend
+        )
+        _chatMessages.update { it + userMsg + assistantMsg }
+        _isChatStreaming.value = true
+        _chatLoadingEngine.value = false
+
+        activeChatJob = viewModelScope.launch {
+            try {
+                runner.sendChatMessage(
+                    modelPath = ready.localPath,
+                    backendMode = backend,
+                    prompt = text,
+                    config = config
+                ) { update ->
+                    _chatLoadingEngine.value = update.isLoadingEngine
+                    _chatMessages.update { list ->
+                        list.map { msg ->
+                            if (msg.id == assistantId) {
+                                msg.copy(
+                                    text = update.textSoFar,
+                                    isStreaming = !update.done,
+                                    decodeTps = update.decodeTps ?: msg.decodeTps,
+                                    prefillTps = update.prefillTps ?: msg.prefillTps,
+                                    ttftMs = update.ttftMs ?: msg.ttftMs
+                                )
+                            } else {
+                                msg
+                            }
+                        }
+                    }
+                }
+            } catch (e: CancellationException) {
+                _chatMessages.update { list ->
+                    list.map { msg ->
+                        if (msg.id == assistantId) {
+                            msg.copy(
+                                isStreaming = false,
+                                text = msg.text.ifBlank { "Stopped." }
+                            )
+                        } else msg
+                    }
+                }
+                throw e
+            } catch (e: Exception) {
+                _chatMessages.update { list ->
+                    list.map { msg ->
+                        if (msg.id == assistantId) {
+                            msg.copy(
+                                isStreaming = false,
+                                isError = true,
+                                text = e.localizedMessage ?: "Failed to generate reply."
+                            )
+                        } else msg
+                    }
+                }
+            } finally {
+                _isChatStreaming.value = false
+                _chatLoadingEngine.value = false
+            }
+        }
+    }
+
     private fun applyCompletedResult(mode: BackendMode, result: InferenceResult) {
         _raceSlots.update { current ->
             current.toMutableMap().apply {
@@ -374,6 +680,8 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
 
     override fun onCleared() {
         activeInferenceJob?.cancel()
+        activeGpuTuneJob?.cancel()
+        activeChatJob?.cancel()
         activeImportJob?.cancel()
         super.onCleared()
     }
