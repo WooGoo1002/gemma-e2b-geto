@@ -1,0 +1,248 @@
+package com.example.engine
+
+import com.example.model.AlternativeSwipeCodec
+import com.example.model.BackendMode
+import com.example.model.EngineActivationType
+import com.example.model.TuningConfig
+import kotlin.math.max
+
+/**
+ * Pure, JVM-testable optimizer for combining the winning GPU prefill path and CPU decode path
+ * on Poco X6 Pro 5G (Dimensity 8300-Ultra / Mali-G615 MC6) and managing long-context KV budgets.
+ *
+ * Verified device sweep winners:
+ * - GPU prefill: IR • FP16 (`gpuUseIrModel = true`, `FLOAT16`, `filterKvChannels = true`)
+ * - CPU decode:  YNN • 3T • Headroom (`enableYnnpack = true`, `3T`, `AUTO`, `filterKvChannels = true`, `0xf0`)
+ */
+object HybridOptimizer {
+
+    const val HYSTERESIS_TARGET_RATIO = 0.80
+    const val DEFAULT_SHIFT_DISCARD_PCT = 25
+    const val MIN_SHIFT_DISCARD_PCT = 15
+    const val MAX_SHIFT_DISCARD_PCT = 50
+    const val MIN_RESERVE_OUTPUT_TOKENS = 192
+    const val MAX_RESERVE_OUTPUT_TOKENS = 512
+
+    data class TrimmedContext(
+        val history: List<Pair<String, String>>,
+        val trimmedTurnCount: Int,
+        val estimatedPromptTokens: Int,
+        val didReuseAnchor: Boolean,
+        val keptPrefixTokens: Int = 0,
+        val keptGreeting: Boolean = false,
+        val didShiftNow: Boolean = false
+    )
+
+    /**
+     * Resolves the dedicated GPU prefill configuration so GPU always uses Mali-tuned IR + FP16
+     * (without being overridden by CPU's YNNPACK AUTO activation).
+     */
+    fun resolveGpuPrefillConfig(config: TuningConfig): TuningConfig = config.copy(
+        preferredBackend = BackendMode.GPU,
+        activationType = config.gpuActivationType,
+        gpuUseIrModel = config.gpuUseIrModel,
+        filterKvChannels = config.filterKvChannels,
+        enableYnnpack = false,
+        enableDiskCache = true,
+        boostWorkerPriority = true,
+        pinBigCoresOnly = false
+    )
+
+    /**
+     * Resolves the dedicated CPU decode configuration so CPU always uses Armv9 YNNPACK + AUTO
+     * with big-core pinning (without being forced into Mali FP16 activations).
+     */
+    fun resolveCpuDecodeConfig(config: TuningConfig): TuningConfig = config.copy(
+        preferredBackend = BackendMode.CPU,
+        activationType = config.cpuActivationType,
+        enableYnnpack = config.enableYnnpack,
+        cpuThreads = config.cpuThreads.coerceIn(1, 8),
+        filterKvChannels = config.filterKvChannels,
+        enableDiskCache = true,
+        boostWorkerPriority = true
+    )
+
+    /**
+     * Resolves the runtime config for a single active chat/server engine backend.
+     */
+    fun resolveConfigForBackend(effectiveBackend: BackendMode, config: TuningConfig): TuningConfig =
+        when (effectiveBackend) {
+            BackendMode.GPU -> resolveGpuPrefillConfig(config)
+            BackendMode.CPU, BackendMode.HYBRID -> resolveCpuDecodeConfig(config)
+        }
+
+    /**
+     * Applies the combined Poco X6 Pro 5G winning Hybrid profile:
+     * GPU prefill = IR • FP16 • KV-trim, CPU decode = YNN • 3T • AUTO • KV-trim • 0xf0.
+     */
+    fun applyHybridWinnerPreset(current: TuningConfig): TuningConfig = current.copy(
+        presetName = "Hybrid • IR FP16 + YNN 3T",
+        preferredBackend = BackendMode.HYBRID,
+        gpuUseIrModel = true,
+        gpuActivationType = EngineActivationType.FLOAT16,
+        enableYnnpack = true,
+        cpuThreads = 3,
+        cpuActivationType = EngineActivationType.AUTO,
+        activationType = EngineActivationType.AUTO,
+        filterKvChannels = true,
+        pinBigCoresOnly = true,
+        cpuAffinityMask = CpuAffinityHelper.MASK_BIG_4_CORES,
+        boostWorkerPriority = true,
+        enableDiskCache = true,
+        smartContextTrim = true,
+        contextShiftKeepGreeting = true,
+        contextShiftDiscardPct = DEFAULT_SHIFT_DISCARD_PCT
+    )
+
+    fun reserveOutputTokensFor(maxContextTokens: Int): Int =
+        (maxContextTokens / 5).coerceIn(MIN_RESERVE_OUTPUT_TOKENS, MAX_RESERVE_OUTPUT_TOKENS)
+
+    /**
+     * KoboldCpp-style Context Shift adapted cleanly for LiteRT-LM 0.21.0:
+     *
+     * 1. **Protected `n_keep` prefix**: System prompt (Character Card, Persona, Chat Memory,
+     *    Pinned Messages) is never dropped. When [keepFirstGreeting] is enabled and the chat opens
+     *    with an assistant greeting (`fullHistory[0].first == "assistant"`), that opening scene is
+     *    also locked into `n_keep` (if it fits comfortably inside the budget).
+     * 2. **Warm-KV anchor reuse**: Between shifts, if the currently live LiteRT-LM conversation
+     *    matches the kept prefix + tail suffix and still fits inside [maxContextTokens], keeps it
+     *    verbatim so consecutive turns stay 100% cache hits with zero re-prefill.
+     * 3. **Chunked `n_discard` shift**: When the context hits `maxContextTokens - reserveOut`,
+     *    shifts out a chunk of old turns right after `n_keep` sized by [discardPct] (default 25%,
+     *    range 15..50%), aligning cleanly to a user turn so dialogue alternation stays valid.
+     *
+     * Note: LiteRT-LM 0.21.0 does not expose raw llama.cpp `llama_kv_cache_seq_add` RoPE shift
+     * kernels, so each chunk-shift event performs a single clean conversation re-prefill while
+     * every turn between shifts runs hot from the warm KV cache.
+     */
+    fun trimHistoryForContextBudget(
+        systemPrompt: String,
+        fullHistory: List<Pair<String, String>>,
+        newPrompt: String,
+        maxContextTokens: Int,
+        smartTrimEnabled: Boolean = true,
+        warmAnchorHistory: List<Pair<String, String>>? = null,
+        keepFirstGreeting: Boolean = true,
+        discardPct: Int = DEFAULT_SHIFT_DISCARD_PCT
+    ): TrimmedContext {
+        val sysToks = AlternativeSwipeCodec.estimateTokens(systemPrompt)
+        val newToks = AlternativeSwipeCodec.estimateTokens(newPrompt)
+        val reserveOut = reserveOutputTokensFor(maxContextTokens)
+        val inputBudget = max(256, maxContextTokens - reserveOut)
+
+        val safeDiscardPct = discardPct.coerceIn(MIN_SHIFT_DISCARD_PCT, MAX_SHIFT_DISCARD_PCT)
+        val fullHistToks = fullHistory.sumOf { turnTokens(it) }
+        val fullTotal = sysToks + fullHistToks + newToks
+
+        val firstGreetingCandidate = fullHistory.firstOrNull()?.takeIf { keepFirstGreeting && it.first == "assistant" }
+        val greetingToks = firstGreetingCandidate?.let { turnTokens(it) } ?: 0
+        val canLockGreeting = firstGreetingCandidate != null &&
+            fullHistory.size > 1 &&
+            (sysToks + greetingToks + newToks) <= (inputBudget * 0.72).toInt()
+        val nKeepTurns = if (canLockGreeting) 1 else 0
+        val keptPrefixToks = sysToks + if (canLockGreeting) greetingToks else 0
+
+        if (!smartTrimEnabled || fullTotal <= inputBudget || fullHistory.isEmpty()) {
+            return TrimmedContext(
+                history = fullHistory,
+                trimmedTurnCount = 0,
+                estimatedPromptTokens = fullTotal,
+                didReuseAnchor = false,
+                keptPrefixTokens = keptPrefixToks,
+                keptGreeting = canLockGreeting,
+                didShiftNow = false
+            )
+        }
+
+        // Fast-path: if the currently warm KV conversation already matches the locked n_keep prefix
+        // (optional greeting) + a suffix of the remaining history and fits inside inputBudget, reuse
+        // it verbatim so LiteRT-LM skips re-prefilling until the next chunk boundary.
+        if (!warmAnchorHistory.isNullOrEmpty() &&
+            warmAnchorHistory.size < fullHistory.size &&
+            matchesPrefixAndSuffix(fullHistory, warmAnchorHistory, nKeepTurns)
+        ) {
+            val anchorToks = warmAnchorHistory.sumOf { turnTokens(it) }
+            val anchorTotal = sysToks + anchorToks + newToks
+            if (anchorTotal <= inputBudget) {
+                return TrimmedContext(
+                    history = warmAnchorHistory,
+                    trimmedTurnCount = fullHistory.size - warmAnchorHistory.size,
+                    estimatedPromptTokens = anchorTotal,
+                    didReuseAnchor = true,
+                    keptPrefixTokens = keptPrefixToks,
+                    keptGreeting = canLockGreeting,
+                    didShiftNow = false
+                )
+            }
+        }
+
+        // KoboldCpp chunked shift: drop oldest turns past n_keep down to (1 - discardPct/100) of
+        // the input budget so several upcoming replies hit the warm KV cache without shifting again.
+        val targetRatio = (1.0 - (safeDiscardPct / 100.0)).coerceIn(0.45, 0.85)
+        val targetBudget = max(keptPrefixToks + newToks, (inputBudget * targetRatio).toInt())
+        val availableForTail = (targetBudget - keptPrefixToks - newToks).coerceAtLeast(0)
+
+        var accumulated = 0
+        var keepFromIndex = fullHistory.size
+        for (i in fullHistory.size - 1 downTo nKeepTurns) {
+            val t = turnTokens(fullHistory[i])
+            if (accumulated + t > availableForTail && keepFromIndex < fullHistory.size) {
+                break
+            }
+            accumulated += t
+            keepFromIndex = i
+        }
+
+        // Align the shifted tail boundary onto a user turn so [greeting?] + [user, assistant, ...]
+        // preserves clean role alternation.
+        if (keepFromIndex in (nKeepTurns + 1) until fullHistory.size &&
+            fullHistory[keepFromIndex].first == "assistant"
+        ) {
+            keepFromIndex += 1
+        }
+
+        val prefix = if (canLockGreeting) listOf(fullHistory.first()) else emptyList()
+        val tail = if (keepFromIndex < fullHistory.size) {
+            fullHistory.subList(keepFromIndex, fullHistory.size)
+        } else {
+            emptyList()
+        }
+        val kept = prefix + tail
+        val keptToks = kept.sumOf { turnTokens(it) }
+        val shiftedCount = (fullHistory.size - kept.size).coerceAtLeast(0)
+        return TrimmedContext(
+            history = kept,
+            trimmedTurnCount = shiftedCount,
+            estimatedPromptTokens = sysToks + keptToks + newToks,
+            didReuseAnchor = false,
+            keptPrefixTokens = keptPrefixToks,
+            keptGreeting = canLockGreeting,
+            didShiftNow = shiftedCount > 0
+        )
+    }
+
+    private fun turnTokens(turn: Pair<String, String>): Int =
+        AlternativeSwipeCodec.estimateTokens(turn.second) + 6
+
+    private fun matchesPrefixAndSuffix(
+        full: List<Pair<String, String>>,
+        candidate: List<Pair<String, String>>,
+        nKeepPrefix: Int
+    ): Boolean {
+        if (candidate.size > full.size) return false
+        if (nKeepPrefix > 0) {
+            if (candidate.size < nKeepPrefix) return false
+            for (i in 0 until nKeepPrefix) {
+                if (full[i] != candidate[i]) return false
+            }
+        }
+        val tailSize = candidate.size - nKeepPrefix
+        if (tailSize < 0) return false
+        val fullOffset = full.size - tailSize
+        if (fullOffset < nKeepPrefix) return false
+        for (i in 0 until tailSize) {
+            if (full[fullOffset + i] != candidate[nKeepPrefix + i]) return false
+        }
+        return true
+    }
+}

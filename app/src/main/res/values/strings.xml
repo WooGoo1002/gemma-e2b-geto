@@ -1,17 +1,46 @@
 <resources>
-    <string name="app_name">EdgeTune G4</string>
+    <string name="app_name">Agnite RT</string>
     <string name="nav_chat">Chat</string>
+    <string name="nav_characters">Cards</string>
+    <string name="nav_server">Host</string>
     <string name="nav_arena">Arena</string>
     <string name="nav_roofline">Roofline</string>
     <string name="nav_scripts">Playbook</string>
     <string name="nav_telemetry">Telemetry</string>
 
+    <string name="cd_create_card">Create character card</string>
+    <string name="cd_import_card">Import character card</string>
+    <string name="cd_chat_history">Open chat history</string>
+    <string name="cd_prev_alt">Previous alternative response</string>
+    <string name="cd_next_alt">Next alternative response</string>
+    <string name="cd_pin_message">Pin message to memory</string>
+    <string name="cd_rewind_here">Rewind chat to here</string>
+    <string name="cd_continue_reply">Continue character reply</string>
+    <string name="cd_chat_memory">Open chat memory</string>
+    <string name="cd_persona_settings">Open persona settings</string>
+    <string name="cd_gen_settings">Open generation settings</string>
+    <string name="card_imported_snackbar">Character card imported</string>
+    <string name="card_exported_snackbar">Character card exported</string>
+    <string name="temp_updated_snackbar">Temperature saved</string>
+    <string name="memory_saved_snackbar">Chat memory saved</string>
+    <string name="persona_saved_snackbar">Persona saved</string>
+    <string name="pinned_snackbar">Message pinned to context</string>
+    <string name="unpinned_snackbar">Message unpinned</string>
+    <string name="branched_snackbar">Branched into new chat</string>
+    <string name="rewound_snackbar">Chat rewound</string>
+
+    <string name="cd_start_server">Start local API server</string>
+    <string name="cd_stop_server">Stop local API server</string>
+    <string name="server_url_copied">Endpoint URL copied</string>
+    <string name="server_started_snackbar">Local API host running</string>
+    <string name="server_stopped_snackbar">Local API host stopped</string>
+
     <string name="cd_send_message">Send message</string>
     <string name="cd_new_chat">Start new chat</string>
     <string name="cd_copy_message">Copy assistant reply</string>
-    <string name="chat_placeholder">Message Gemma 4 E2B…</string>
-    <string name="chat_empty_title">Gemma 4 E2B On-Device</string>
-    <string name="chat_empty_subtitle">Private, offline multi-turn chat running locally on your device via tuned LiteRT-LM.</string>
+    <string name="chat_placeholder">Ask anything (temporary chat)…</string>
+    <string name="chat_empty_title">Temporary Assistant</string>
+    <string name="chat_empty_subtitle">Quick offline Q&amp;A that clears when closed. Switch to Cards for saved characters.</string>
 
     <string name="cd_import_model">Import LiteRT-LM model file</string>
     <string name="cd_run_race">Run three-way benchmark race</string>
@@ -50,6 +79,11 @@
     <string name="gpu_applied_snackbar">Winning GPU config applied to Chat &amp; Arena</string>
     <string name="gpu_cache_cleared_snackbar">OpenCL shader cache cleared</string>
     <string name="btn_gpu_autotune">Auto-Tune GPU</string>
+    <string name="btn_cpu_autotune">Sweep CPU (8×)</string>
     <string name="btn_clear_cache">Clear Cache</string>
+    <string name="cpu_applied_snackbar">Winning CPU config applied to Chat, Arena &amp; Hybrid</string>
+    <string name="cpu_cache_cleared_snackbar">CPU weight cache cleared</string>
+    <string name="hybrid_applied_snackbar">IR FP16 + YNN 3T hybrid profile applied</string>
+    <string name="btn_apply_hybrid_winners">Apply IR FP16 + YNN 3T</string>
     <string name="error_generic_model">Failed to load or run the model file.</string>
 </resources>

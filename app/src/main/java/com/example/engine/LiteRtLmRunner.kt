@@ -6,6 +6,7 @@ import android.os.Process
 import android.os.StatFs
 import android.provider.OpenableColumns
 import com.example.model.BackendMode
+import com.example.model.CpuTuneCandidate
 import com.example.model.EngineActivationType
 import com.example.model.GpuTuneCandidate
 import com.example.model.ModelDiagnostics
@@ -22,17 +23,21 @@ import com.google.ai.edge.litertlm.EngineConfig
 import com.google.ai.edge.litertlm.ExperimentalApi
 import com.google.ai.edge.litertlm.ExperimentalFlags
 import com.google.ai.edge.litertlm.InputData
+import com.google.ai.edge.litertlm.Message
 import com.google.ai.edge.litertlm.Modality
 import com.google.ai.edge.litertlm.ModelInfo
 import com.google.ai.edge.litertlm.SamplerConfig
 import com.google.ai.edge.litertlm.SessionConfig
 import com.google.ai.edge.litertlm.SpeculativeDecodingConfig
 import com.google.ai.edge.litertlm.SpeculativeDecodingMode
+import com.google.ai.edge.litertlm.ThinkingConfig
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.firstOrNull
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
@@ -71,6 +76,17 @@ data class InferenceResult(
     val isNativeBenchmark: Boolean,
     val nativeMarksSummary: String?
 )
+
+/**
+ * LiteRT-LM 0.21.0 Engine instances hold one text backend and cannot transfer a live KV cache
+ * across GPU and CPU engines. Live chat and API host therefore keep the tuned CPU decode engine
+ * warm for HYBRID instead of tearing down and double-loading 2.58 GB weights on every reply.
+ */
+fun resolveChatEngineBackend(requestedMode: BackendMode): BackendMode =
+    if (requestedMode == BackendMode.HYBRID) BackendMode.CPU else requestedMode
+
+fun canShareWarmEngine(from: BackendMode, to: BackendMode): Boolean =
+    resolveChatEngineBackend(from) == resolveChatEngineBackend(to)
 
 /**
  * LiteRT-LM 0.21.0 runner applying real native engine-level flags discovered inside the AAR:
@@ -122,15 +138,39 @@ class LiteRtLmRunner(private val context: Context) {
 
     fun getCacheSizeMb(): Double = folderSizeMb(cacheRootDir)
 
-    suspend fun clearGpuCaches() = withContext(Dispatchers.IO) {
-        closeChatSessionUnsafe()
+    fun getCpuCacheSizeMb(): Double {
+        if (!cacheRootDir.exists()) return 0.0
+        var total = 0L
         cacheRootDir.listFiles()?.forEach { child ->
-            if (child.name.startsWith("gpu_")) {
-                child.deleteRecursively()
+            if (child.name.startsWith("cpu_")) {
+                child.walkTopDown().forEach { f -> if (f.isFile) total += f.length() }
             }
         }
-        // Also clear legacy cacheDir location if present
-        File(context.cacheDir, "litertlm_cache").deleteRecursively()
+        return total / (1024.0 * 1024.0)
+    }
+
+    suspend fun clearGpuCaches() = withContext(Dispatchers.IO) {
+        engineMutex.withLock {
+            closeChatSessionUnsafe()
+            cacheRootDir.listFiles()?.forEach { child ->
+                if (child.name.startsWith("gpu_")) {
+                    child.deleteRecursively()
+                }
+            }
+            // Also clear legacy cacheDir location if present
+            File(context.cacheDir, "litertlm_cache").deleteRecursively()
+        }
+    }
+
+    suspend fun clearCpuCaches() = withContext(Dispatchers.IO) {
+        engineMutex.withLock {
+            closeChatSessionUnsafe()
+            cacheRootDir.listFiles()?.forEach { child ->
+                if (child.name.startsWith("cpu_")) {
+                    child.deleteRecursively()
+                }
+            }
+        }
     }
 
     private suspend inline fun <T> withWorkerPriority(boost: Boolean, crossinline block: suspend () -> T): T {
@@ -188,12 +228,56 @@ class LiteRtLmRunner(private val context: Context) {
         val gpuUseIrModel: Boolean,
         val filterKvChannels: Boolean,
         val activationType: EngineActivationType,
-        val speculativeMode: SpeculativeMode
+        val speculativeMode: SpeculativeMode,
+        val pinBigCoresOnly: Boolean,
+        val cpuAffinityMask: String
     )
+
+    private val engineMutex = Mutex()
 
     private var chatSessionKey: ChatSessionKey? = null
     private var chatEngine: Engine? = null
     private var chatConversation: Conversation? = null
+    private var chatOwnerKey: String? = null
+    private var chatSystemPrompt: String? = null
+    private var chatSamplerSignature: String? = null
+    private var chatMaxOutSignature: Int? = null
+    private val chatTranscript = mutableListOf<Pair<String, String>>()
+    @Volatile
+    private var cachedHasNeuroPilotNpu: Boolean? = null
+
+    fun isEngineWarm(): Boolean = chatEngine != null
+
+    private fun hasNeuroPilotNpuCached(): Boolean {
+        return cachedHasNeuroPilotNpu ?: HardwareTelemetryProbe.capture(context).hasNeuroPilotNpu.also {
+            cachedHasNeuroPilotNpu = it
+        }
+    }
+
+    data class ApiMessageInput(
+        val role: String,
+        val content: String
+    )
+
+    data class ApiSamplingOverride(
+        val temperature: Double? = null,
+        val topP: Double? = null,
+        val topK: Int? = null,
+        val maxOutputTokens: Int? = null,
+        val stopSequences: List<String> = emptyList()
+    )
+
+    data class ApiCompletionStats(
+        val fullText: String,
+        val promptTokens: Int,
+        val generatedTokens: Int,
+        val prefillTps: Double,
+        val decodeTps: Double,
+        val prefillMs: Long,
+        val decodeMs: Long,
+        val ttftMs: Long,
+        val finishReason: String
+    )
 
     data class ChatTurnUpdate(
         val textSoFar: String,
@@ -201,12 +285,103 @@ class LiteRtLmRunner(private val context: Context) {
         val done: Boolean = false,
         val decodeTps: Double? = null,
         val prefillTps: Double? = null,
-        val ttftMs: Long? = null
+        val ttftMs: Long? = null,
+        val loadTimeMs: Long? = null,
+        val generatedTokens: Int = 0,
+        val promptTokens: Int = 0,
+        val shiftedTurnCount: Int = 0,
+        val keptPrefixTokens: Int = 0,
+        val didShiftNow: Boolean = false,
+        val didReuseShiftAnchor: Boolean = false
     )
 
     suspend fun closeChatSession() = withContext(Dispatchers.IO) {
-        closeChatSessionUnsafe()
+        engineMutex.withLock {
+            closeChatSessionUnsafe()
+        }
     }
+
+    /**
+     * Clears only the active KV conversation while keeping the multi-GB Engine weights warm in RAM,
+     * so starting a new chat or resetting a character chat skips model reload completely.
+     */
+    suspend fun resetConversationOnly() = withContext(Dispatchers.IO) {
+        engineMutex.withLock {
+            closeConversationOnlyUnsafe()
+        }
+    }
+
+    /**
+     * Lazily initializes the active chat Engine in the background so the first reply avoids cold load.
+     * No-op when a compatible engine (e.g. CPU shared by CPU and HYBRID) is already warm in RAM.
+     */
+    @OptIn(ExperimentalApi::class)
+    suspend fun preloadChatEngine(
+        modelPath: String,
+        backendMode: BackendMode,
+        config: TuningConfig
+    ): Long = withContext(Dispatchers.IO) {
+        engineMutex.withLock {
+            val effectiveBackend = resolveChatEngineBackend(backendMode)
+            val resolvedConfig = HybridOptimizer.resolveConfigForBackend(effectiveBackend, config)
+            applyNativeEngineFlags(resolvedConfig, hasNeuroPilotNpuCached())
+            val key = buildSessionKey(modelPath, effectiveBackend, resolvedConfig)
+            if (chatSessionKey == key && chatEngine != null) {
+                return@withLock 0L
+            }
+            closeChatSessionUnsafe()
+            val startNs = System.nanoTime()
+            val shouldPinCpu = effectiveBackend == BackendMode.CPU && resolvedConfig.pinBigCoresOnly
+            val specCfg = mapSpeculativeConfig(resolvedConfig)
+            val backend = when (effectiveBackend) {
+                BackendMode.GPU -> Backend.GPU()
+                else -> Backend.CPU(numOfThreads = resolvedConfig.cpuThreads)
+            }
+            val engine = Engine(
+                EngineConfig(
+                    modelPath = modelPath,
+                    backend = backend,
+                    cacheDir = cacheDirFor(effectiveBackend, resolvedConfig),
+                    maxNumTokens = resolvedConfig.maxContextTokens,
+                    activationDataType = mapActivationType(resolvedConfig.activationType),
+                    speculativeDecodingConfig = specCfg
+                )
+            )
+            withWorkerPriority(resolvedConfig.boostWorkerPriority) {
+                if (shouldPinCpu) {
+                    CpuAffinityHelper.applyMaskToSelf(resolvedConfig.cpuAffinityMask)
+                } else {
+                    CpuAffinityHelper.restoreAllCores()
+                }
+                engine.initialize()
+                if (shouldPinCpu) {
+                    CpuAffinityHelper.applyMaskToSelf(resolvedConfig.cpuAffinityMask)
+                }
+            }
+            chatEngine = engine
+            chatSessionKey = key
+            ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
+        }
+    }
+
+    private fun buildSessionKey(
+        modelPath: String,
+        effectiveBackend: BackendMode,
+        config: TuningConfig
+    ): ChatSessionKey = ChatSessionKey(
+        modelPath = modelPath,
+        backendMode = effectiveBackend,
+        cpuThreads = config.cpuThreads,
+        maxContextTokens = config.maxContextTokens,
+        enableDiskCache = config.enableDiskCache,
+        enableYnnpack = config.enableYnnpack,
+        gpuUseIrModel = config.gpuUseIrModel,
+        filterKvChannels = config.filterKvChannels,
+        activationType = config.activationType,
+        speculativeMode = config.speculativeMode,
+        pinBigCoresOnly = config.pinBigCoresOnly,
+        cpuAffinityMask = config.cpuAffinityMask
+    )
 
     private fun closeChatSessionUnsafe() {
         runCatching { chatConversation?.close() }
@@ -214,6 +389,22 @@ class LiteRtLmRunner(private val context: Context) {
         chatConversation = null
         chatEngine = null
         chatSessionKey = null
+        chatOwnerKey = null
+        chatSystemPrompt = null
+        chatSamplerSignature = null
+        chatMaxOutSignature = null
+        chatTranscript.clear()
+        CpuAffinityHelper.restoreAllCores()
+    }
+
+    private fun closeConversationOnlyUnsafe() {
+        runCatching { chatConversation?.close() }
+        chatConversation = null
+        chatOwnerKey = null
+        chatSystemPrompt = null
+        chatSamplerSignature = null
+        chatMaxOutSignature = null
+        chatTranscript.clear()
     }
 
     @OptIn(ExperimentalApi::class)
@@ -222,131 +413,709 @@ class LiteRtLmRunner(private val context: Context) {
         backendMode: BackendMode,
         prompt: String,
         config: TuningConfig,
+        ownerKey: String = "temp_assistant",
+        systemInstruction: String = "You are a helpful, clear, and concise on-device AI assistant.",
+        initialHistory: List<Pair<String, String>> = emptyList(),
+        temperatureOverride: Float? = null,
+        topPOverride: Float? = null,
+        topKOverride: Int? = null,
         onUpdate: (ChatTurnUpdate) -> Unit
     ) = withContext(Dispatchers.IO) {
-        if (backendMode == BackendMode.HYBRID) {
-            closeChatSessionUnsafe()
-            val res = runSingleBackend(modelPath, BackendMode.HYBRID, prompt, config) { progress ->
-                if (progress.phase == SlotRunPhase.LOADING_ENGINE || progress.phase == SlotRunPhase.HANDOFF) {
-                    onUpdate(ChatTurnUpdate(textSoFar = progress.textSoFar, isLoadingEngine = true))
-                } else {
-                    onUpdate(ChatTurnUpdate(textSoFar = progress.textSoFar, ttftMs = progress.ttftMs))
+        engineMutex.withLock {
+            val effTemp = (temperatureOverride ?: config.temperature).coerceIn(0f, 2f)
+            val effTopP = (topPOverride ?: config.topP).coerceIn(0.1f, 1f)
+            val effTopK = (topKOverride ?: config.topK).coerceIn(1, 128)
+            val effectiveConfig = config.copy(
+                temperature = effTemp,
+                topP = effTopP,
+                topK = effTopK
+            )
+
+            // LiteRT-LM 0.21.0 cannot transfer a live KV cache from a GPU Engine to a CPU Engine.
+            // Reusing the warm CPU decode engine for HYBRID eliminates the double 2.58 GB cold reload
+            // and discarded GPU prefill on every back-to-back reply (Arena still benchmarks split mode).
+            val effectiveBackend = resolveChatEngineBackend(backendMode)
+            val resolvedConfig = HybridOptimizer.resolveConfigForBackend(effectiveBackend, effectiveConfig)
+            applyNativeEngineFlags(resolvedConfig, hasNeuroPilotNpuCached())
+
+            val key = buildSessionKey(modelPath, effectiveBackend, resolvedConfig)
+            val shouldPinCpu = effectiveBackend == BackendMode.CPU && resolvedConfig.pinBigCoresOnly
+            val thinkingCfg = ThinkingConfig(enableThinking = resolvedConfig.enableThinking)
+            val samplerSig = "${effTopK}_${effTopP}_${effTemp}_${resolvedConfig.enableThinking}"
+            var loadTimeMs = 0L
+
+            if (chatSessionKey != key || chatEngine == null) {
+                closeChatSessionUnsafe()
+                onUpdate(ChatTurnUpdate(textSoFar = "", isLoadingEngine = true))
+                val loadStartNs = System.nanoTime()
+                val specCfg = mapSpeculativeConfig(resolvedConfig)
+                val backend = when (effectiveBackend) {
+                    BackendMode.GPU -> Backend.GPU()
+                    else -> Backend.CPU(numOfThreads = resolvedConfig.cpuThreads)
                 }
+                val engine = Engine(
+                    EngineConfig(
+                        modelPath = modelPath,
+                        backend = backend,
+                        cacheDir = cacheDirFor(effectiveBackend, resolvedConfig),
+                        maxNumTokens = resolvedConfig.maxContextTokens,
+                        activationDataType = mapActivationType(resolvedConfig.activationType),
+                        speculativeDecodingConfig = specCfg
+                    )
+                )
+                withWorkerPriority(resolvedConfig.boostWorkerPriority) {
+                    if (shouldPinCpu) {
+                        CpuAffinityHelper.applyMaskToSelf(resolvedConfig.cpuAffinityMask)
+                    } else {
+                        CpuAffinityHelper.restoreAllCores()
+                    }
+                    engine.initialize()
+                    if (shouldPinCpu) {
+                        CpuAffinityHelper.applyMaskToSelf(resolvedConfig.cpuAffinityMask)
+                    }
+                }
+                chatEngine = engine
+                chatSessionKey = key
+                loadTimeMs = ((System.nanoTime() - loadStartNs) / 1_000_000L).coerceAtLeast(1L)
             }
+
+            // Rolling context window with 80% hysteresis + warm-KV anchor reuse so long chats
+            // stay fast without overflowing KV cache or rebuilding every single turn.
+            val anchorCandidate = if (
+                chatConversation != null &&
+                chatOwnerKey == ownerKey &&
+                chatSystemPrompt == systemInstruction &&
+                chatSamplerSignature == samplerSig &&
+                chatMaxOutSignature == null
+            ) {
+                chatTranscript.toList()
+            } else {
+                null
+            }
+            val trimmedCtx = HybridOptimizer.trimHistoryForContextBudget(
+                systemPrompt = systemInstruction,
+                fullHistory = initialHistory,
+                newPrompt = prompt,
+                maxContextTokens = resolvedConfig.maxContextTokens,
+                smartTrimEnabled = resolvedConfig.smartContextTrim,
+                warmAnchorHistory = anchorCandidate,
+                keepFirstGreeting = resolvedConfig.contextShiftKeepGreeting,
+                discardPct = resolvedConfig.contextShiftDiscardPct
+            )
+            val effectiveHistory = trimmedCtx.history
+
+            val canReuseWarmKv = chatConversation != null &&
+                chatOwnerKey == ownerKey &&
+                chatSystemPrompt == systemInstruction &&
+                chatSamplerSignature == samplerSig &&
+                chatMaxOutSignature == null &&
+                chatTranscript == effectiveHistory
+
+            if (!canReuseWarmKv) {
+                closeConversationOnlyUnsafe()
+                val engine = chatEngine ?: throw IllegalStateException("Chat engine missing.")
+                val specCfg = mapSpeculativeConfig(resolvedConfig)
+                val initialMsgs = effectiveHistory.map { (role, text) ->
+                    if (role == "assistant") Message.model(text) else Message.user(text)
+                }
+                val conversation = engine.createConversation(
+                    ConversationConfig(
+                        systemInstruction = Contents.of(systemInstruction),
+                        initialMessages = initialMsgs,
+                        samplerConfig = SamplerConfig(
+                            topK = effTopK,
+                            topP = effTopP.toDouble(),
+                            temperature = effTemp.toDouble()
+                        ),
+                        speculativeDecodingConfig = specCfg,
+                        thinkingConfig = thinkingCfg
+                    )
+                )
+                chatConversation = conversation
+                chatOwnerKey = ownerKey
+                chatSystemPrompt = systemInstruction
+                chatSamplerSignature = samplerSig
+                chatMaxOutSignature = null
+                chatTranscript.addAll(effectiveHistory)
+            }
+
+            val conv = chatConversation ?: throw IllegalStateException("Chat conversation failed to initialize.")
+            val builder = StringBuilder()
+            val sendStartNs = System.nanoTime()
+            val totalPromptToks = trimmedCtx.estimatedPromptTokens
+            var firstTokenNs: Long? = null
+            var lastTokenNs = 0L
+            var chunkCount = 0
+
+            try {
+                withWorkerPriority(resolvedConfig.boostWorkerPriority) {
+                    conv.sendMessageAsync(prompt, thinkingConfig = thinkingCfg).collect { chunk ->
+                        currentCoroutineContext().ensureActive()
+                        val textChunk = chunk.toString()
+                        if (textChunk.isNotEmpty()) {
+                            val nowNs = System.nanoTime()
+                            val recordedFirst = firstTokenNs ?: nowNs.also { firstTokenNs = it }
+                            lastTokenNs = nowNs
+                            builder.append(textChunk)
+                            chunkCount++
+                            val textNow = builder.toString()
+                            val ttftMs = (recordedFirst - sendStartNs) / 1_000_000L
+                            val estGenNow = estimateTokens(textNow).coerceAtLeast(chunkCount).coerceAtLeast(1)
+                            val decodeSecNow = ((nowNs - recordedFirst) / 1_000_000_000.0)
+                            val liveTps = if (decodeSecNow >= 0.08 && estGenNow > 1) {
+                                ((estGenNow - 1) / decodeSecNow).coerceAtLeast(0.1)
+                            } else null
+                            onUpdate(
+                                ChatTurnUpdate(
+                                    textSoFar = textNow,
+                                    ttftMs = ttftMs,
+                                    loadTimeMs = loadTimeMs,
+                                    decodeTps = liveTps,
+                                    generatedTokens = estGenNow,
+                                    promptTokens = totalPromptToks,
+                                    shiftedTurnCount = trimmedCtx.trimmedTurnCount,
+                                    keptPrefixTokens = trimmedCtx.keptPrefixTokens,
+                                    didShiftNow = trimmedCtx.didShiftNow,
+                                    didReuseShiftAnchor = trimmedCtx.didReuseAnchor
+                                )
+                            )
+                        }
+                    }
+                }
+            } catch (e: Throwable) {
+                // Reset native KV conversation so a cancelled/failed turn never corrupts future messages.
+                closeConversationOnlyUnsafe()
+                throw e
+            }
+
+            val endNs = if (lastTokenNs > 0L) lastTokenNs else System.nanoTime()
+            val ttftNs = ((firstTokenNs ?: endNs) - sendStartNs).coerceAtLeast(1_000_000L)
+            val decodeNs = (endNs - (firstTokenNs ?: endNs)).coerceAtLeast(1_000_000L)
+            val outputText = builder.toString()
+            chatTranscript.add("user" to prompt)
+            chatTranscript.add("assistant" to outputText)
+            val promptToks = estimateTokens(prompt)
+            val genToks = estimateTokens(outputText).coerceAtLeast(chunkCount).coerceAtLeast(1)
+
+            var nativePrefill: Double? = null
+            var nativeDecode: Double? = null
+            var nativeTtftMs: Long? = null
+            runCatching {
+                val info = conv.getBenchmarkInfo()
+                if (info.lastPrefillTokensPerSecond > 0.0) nativePrefill = info.lastPrefillTokensPerSecond
+                if (info.lastDecodeTokensPerSecond > 0.0) nativeDecode = info.lastDecodeTokensPerSecond
+                if (info.timeToFirstTokenInSecond > 0.0) nativeTtftMs = (info.timeToFirstTokenInSecond * 1000.0).toLong()
+            }
+
             onUpdate(
                 ChatTurnUpdate(
-                    textSoFar = res.outputText,
+                    textSoFar = outputText,
                     done = true,
-                    decodeTps = res.decodeTps,
-                    prefillTps = res.prefillTps,
-                    ttftMs = res.ttftMs
+                    decodeTps = nativeDecode ?: (max(1, genToks - 1) / (decodeNs / 1_000_000_000.0)).coerceAtLeast(0.1),
+                    prefillTps = nativePrefill ?: (promptToks / (ttftNs / 1_000_000_000.0)).coerceAtLeast(0.1),
+                    ttftMs = nativeTtftMs ?: (ttftNs / 1_000_000L),
+                    loadTimeMs = loadTimeMs,
+                    generatedTokens = genToks,
+                    promptTokens = totalPromptToks,
+                    shiftedTurnCount = trimmedCtx.trimmedTurnCount,
+                    keptPrefixTokens = trimmedCtx.keptPrefixTokens,
+                    didShiftNow = trimmedCtx.didShiftNow,
+                    didReuseShiftAnchor = trimmedCtx.didReuseAnchor
                 )
             )
-            return@withContext
         }
+    }
 
-        val snap = HardwareTelemetryProbe.capture(context)
-        applyNativeEngineFlags(config, snap.hasNeuroPilotNpu)
 
-        val key = ChatSessionKey(
-            modelPath = modelPath,
-            backendMode = backendMode,
-            cpuThreads = config.cpuThreads,
-            maxContextTokens = config.maxContextTokens,
-            enableDiskCache = config.enableDiskCache,
-            enableYnnpack = config.enableYnnpack,
-            gpuUseIrModel = config.gpuUseIrModel,
-            filterKvChannels = config.filterKvChannels,
-            activationType = config.activationType,
-            speculativeMode = config.speculativeMode
-        )
 
-        if (chatSessionKey != key || chatEngine == null || chatConversation == null) {
-            closeChatSessionUnsafe()
-            onUpdate(ChatTurnUpdate(textSoFar = "", isLoadingEngine = true))
-            val specCfg = mapSpeculativeConfig(config)
-            val backend = when (backendMode) {
-                BackendMode.GPU -> Backend.GPU()
-                else -> Backend.CPU(numOfThreads = config.cpuThreads)
+    /**
+     * OpenAI + llama.cpp compatible chat completion runner with:
+     * - Persistent resident Engine in RAM
+     * - Warm KV cache hit when ChatterUI appends the next user message to the existing transcript
+     * - InitialMessages seeding when chat history is switched, edited, or regenerated
+     * - Stop-sequence trimming
+     */
+    @OptIn(ExperimentalApi::class)
+    suspend fun runServerChatCompletion(
+        modelPath: String,
+        backendMode: BackendMode,
+        messages: List<ApiMessageInput>,
+        config: TuningConfig,
+        sampling: ApiSamplingOverride,
+        onStatusEvent: () -> Unit,
+        onTokenDelta: (String) -> Unit
+    ): ApiCompletionStats = withContext(Dispatchers.IO) {
+        engineMutex.withLock {
+            applyNativeEngineFlags(config, hasNeuroPilotNpuCached())
+
+            val systemParts = messages
+                .filter { it.role.equals("system", ignoreCase = true) || it.role.equals("developer", ignoreCase = true) }
+                .map { it.content.trim() }
+                .filter { it.isNotEmpty() }
+            val systemPrompt = systemParts.joinToString("\n\n").ifEmpty { null }
+
+            val nonSystem = messages.filter {
+                !it.role.equals("system", ignoreCase = true) && !it.role.equals("developer", ignoreCase = true)
             }
-            val engine = Engine(
-                EngineConfig(
-                    modelPath = modelPath,
-                    backend = backend,
-                    cacheDir = cacheDirFor(backendMode, config),
-                    maxNumTokens = config.maxContextTokens,
-                    activationDataType = mapActivationType(config.activationType),
-                    speculativeDecodingConfig = specCfg
-                )
+
+            val historyList: List<Pair<String, String>>
+            val finalPrompt: String
+            if (nonSystem.isNotEmpty() && nonSystem.last().role.equals("user", ignoreCase = true)) {
+                historyList = nonSystem.dropLast(1).map { normalizeRole(it.role) to it.content }
+                finalPrompt = nonSystem.last().content
+            } else if (nonSystem.isNotEmpty()) {
+                historyList = nonSystem.map { normalizeRole(it.role) to it.content }
+                finalPrompt = "Continue."
+            } else {
+                historyList = emptyList()
+                finalPrompt = "Hello."
+            }
+
+            val effectiveBackend = resolveChatEngineBackend(backendMode)
+            return@withLock runServerChatSingleUnlocked(
+                modelPath = modelPath,
+                effectiveBackend = effectiveBackend,
+                systemPrompt = systemPrompt,
+                historyList = historyList,
+                finalPrompt = finalPrompt,
+                config = config,
+                sampling = sampling,
+                onStatusEvent = onStatusEvent,
+                onTokenDelta = onTokenDelta
             )
+        }
+    }
+
+    @OptIn(ExperimentalApi::class)
+    private suspend fun runServerChatSingleUnlocked(
+        modelPath: String,
+        effectiveBackend: BackendMode,
+        systemPrompt: String?,
+        historyList: List<Pair<String, String>>,
+        finalPrompt: String,
+        config: TuningConfig,
+        sampling: ApiSamplingOverride,
+        onStatusEvent: () -> Unit,
+        onTokenDelta: (String) -> Unit
+    ): ApiCompletionStats {
+        val resolvedConfig = HybridOptimizer.resolveConfigForBackend(effectiveBackend, config)
+        applyNativeEngineFlags(resolvedConfig, hasNeuroPilotNpuCached())
+
+        val key = buildSessionKey(modelPath, effectiveBackend, resolvedConfig)
+
+            val effTopK = sampling.topK ?: resolvedConfig.topK
+            val effTopP = sampling.topP ?: resolvedConfig.topP.toDouble()
+            val effTemp = sampling.temperature ?: resolvedConfig.temperature.toDouble()
+            val effMaxOut = sampling.maxOutputTokens?.takeIf { it > 0 }
+            val thinkingCfg = ThinkingConfig(enableThinking = resolvedConfig.enableThinking)
+            val samplerSig = "${effTopK}_${effTopP}_${effTemp}_${resolvedConfig.enableThinking}"
+            val shouldPinCpu = effectiveBackend == BackendMode.CPU && resolvedConfig.pinBigCoresOnly
+
+            if (chatSessionKey != key || chatEngine == null) {
+                closeChatSessionUnsafe()
+                onStatusEvent()
+                val specCfg = mapSpeculativeConfig(resolvedConfig)
+                val backend = when (effectiveBackend) {
+                    BackendMode.GPU -> Backend.GPU()
+                    else -> Backend.CPU(numOfThreads = resolvedConfig.cpuThreads)
+                }
+                val engine = Engine(
+                    EngineConfig(
+                        modelPath = modelPath,
+                        backend = backend,
+                        cacheDir = cacheDirFor(effectiveBackend, resolvedConfig),
+                        maxNumTokens = resolvedConfig.maxContextTokens,
+                        activationDataType = mapActivationType(resolvedConfig.activationType),
+                        speculativeDecodingConfig = specCfg
+                    )
+                )
+                withWorkerPriority(resolvedConfig.boostWorkerPriority) {
+                    if (shouldPinCpu) {
+                        CpuAffinityHelper.applyMaskToSelf(resolvedConfig.cpuAffinityMask)
+                    } else {
+                        CpuAffinityHelper.restoreAllCores()
+                    }
+                    engine.initialize()
+                    if (shouldPinCpu) {
+                        CpuAffinityHelper.applyMaskToSelf(resolvedConfig.cpuAffinityMask)
+                    }
+                }
+                chatEngine = engine
+                chatSessionKey = key
+            }
+
+            val serverAnchor = if (
+                chatConversation != null &&
+                chatOwnerKey == "server" &&
+                chatSystemPrompt == systemPrompt &&
+                chatSamplerSignature == samplerSig &&
+                chatMaxOutSignature == effMaxOut
+            ) {
+                chatTranscript.toList()
+            } else {
+                null
+            }
+            val effectiveServerHistory = HybridOptimizer.trimHistoryForContextBudget(
+                systemPrompt = systemPrompt.orEmpty(),
+                fullHistory = historyList,
+                newPrompt = finalPrompt,
+                maxContextTokens = resolvedConfig.maxContextTokens,
+                smartTrimEnabled = resolvedConfig.smartContextTrim,
+                warmAnchorHistory = serverAnchor,
+                keepFirstGreeting = resolvedConfig.contextShiftKeepGreeting,
+                discardPct = resolvedConfig.contextShiftDiscardPct
+            ).history
+
+            val canReuseWarmKv = chatConversation != null &&
+                chatOwnerKey == "server" &&
+                chatSystemPrompt == systemPrompt &&
+                chatSamplerSignature == samplerSig &&
+                chatMaxOutSignature == effMaxOut &&
+                chatTranscript == effectiveServerHistory
+
+            if (!canReuseWarmKv) {
+                closeConversationOnlyUnsafe()
+                onStatusEvent()
+                val engine = chatEngine ?: throw IllegalStateException("Engine failed to stay initialized.")
+                val specCfg = mapSpeculativeConfig(resolvedConfig)
+                val initialMsgs = effectiveServerHistory.map { (role, text) ->
+                    if (role == "assistant") Message.model(text) else Message.user(text)
+                }
+                val conversation = engine.createConversation(
+                    ConversationConfig(
+                        systemInstruction = systemPrompt?.let { Contents.of(it) },
+                        initialMessages = initialMsgs,
+                        samplerConfig = SamplerConfig(
+                            topK = effTopK,
+                            topP = effTopP,
+                            temperature = effTemp
+                        ),
+                        maxOutputToken = effMaxOut,
+                        speculativeDecodingConfig = specCfg,
+                        thinkingConfig = thinkingCfg
+                    )
+                )
+                chatConversation = conversation
+                chatOwnerKey = "server"
+                chatSystemPrompt = systemPrompt
+                chatSamplerSignature = samplerSig
+                chatMaxOutSignature = effMaxOut
+                chatTranscript.addAll(effectiveServerHistory)
+            }
+
+            val conv = chatConversation ?: throw IllegalStateException("Conversation failed to initialize.")
+            val sendStartNs = System.nanoTime()
+            var firstTokenNs: Long? = null
+            var lastTokenNs = 0L
+            var chunkCount = 0
+            val fullBuilder = StringBuilder()
+            val pendingBuffer = StringBuilder()
+            val stops = sampling.stopSequences.filter { it.isNotEmpty() }
+            val maxStopLen = stops.maxOfOrNull { it.length } ?: 0
+            var hitStop = false
+
             withWorkerPriority(config.boostWorkerPriority) {
-                engine.initialize()
-            }
-            val conversation = engine.createConversation(
-                ConversationConfig(
-                    systemInstruction = Contents.of("You are a helpful, clear, and concise on-device AI assistant."),
-                    samplerConfig = SamplerConfig(
-                        topK = config.topK,
-                        topP = config.topP.toDouble(),
-                        temperature = config.temperature.toDouble()
-                    ),
-                    speculativeDecodingConfig = specCfg
-                )
-            )
-            chatEngine = engine
-            chatConversation = conversation
-            chatSessionKey = key
-        }
-
-        val conv = chatConversation ?: throw IllegalStateException("Chat conversation failed to initialize.")
-        val builder = StringBuilder()
-        val sendStartNs = System.nanoTime()
-        var firstTokenNs: Long? = null
-        var lastTokenNs = 0L
-        var chunkCount = 0
-
-        withWorkerPriority(config.boostWorkerPriority) {
-            conv.sendMessageAsync(prompt).collect { chunk ->
-                currentCoroutineContext().ensureActive()
-                val textChunk = chunk.toString()
-                if (textChunk.isNotEmpty()) {
-                    val nowNs = System.nanoTime()
-                    if (firstTokenNs == null) firstTokenNs = nowNs
-                    lastTokenNs = nowNs
-                    builder.append(textChunk)
-                    chunkCount++
-                    val ttftMs = ((firstTokenNs ?: nowNs) - sendStartNs) / 1_000_000L
-                    onUpdate(ChatTurnUpdate(textSoFar = builder.toString(), ttftMs = ttftMs))
+                runCatching {
+                    conv.sendMessageAsync(finalPrompt, thinkingConfig = thinkingCfg).collect { chunk ->
+                        currentCoroutineContext().ensureActive()
+                        if (hitStop) return@collect
+                        val textChunk = chunk.toString()
+                        if (textChunk.isNotEmpty()) {
+                            val nowNs = System.nanoTime()
+                            if (firstTokenNs == null) firstTokenNs = nowNs
+                            lastTokenNs = nowNs
+                            chunkCount++
+                            if (maxStopLen == 0) {
+                                fullBuilder.append(textChunk)
+                                onTokenDelta(textChunk)
+                            } else {
+                                pendingBuffer.append(textChunk)
+                                val current = pendingBuffer.toString()
+                                val matchedStop = stops.firstOrNull { current.contains(it) }
+                                if (matchedStop != null) {
+                                    val cutIdx = current.indexOf(matchedStop)
+                                    val safeTail = current.substring(0, cutIdx)
+                                    if (safeTail.isNotEmpty()) {
+                                        fullBuilder.append(safeTail)
+                                        onTokenDelta(safeTail)
+                                    }
+                                    pendingBuffer.clear()
+                                    hitStop = true
+                                    runCatching { conv.cancelProcess() }
+                                } else {
+                                    val hold = (maxStopLen - 1).coerceAtLeast(0)
+                                    if (pendingBuffer.length > hold) {
+                                        val flushCount = pendingBuffer.length - hold
+                                        val toEmit = pendingBuffer.substring(0, flushCount)
+                                        pendingBuffer.delete(0, flushCount)
+                                        fullBuilder.append(toEmit)
+                                        onTokenDelta(toEmit)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }.onFailure { err ->
+                    if (!hitStop) throw err
                 }
             }
-        }
 
-        val endNs = if (lastTokenNs > 0L) lastTokenNs else System.nanoTime()
-        val ttftNs = ((firstTokenNs ?: endNs) - sendStartNs).coerceAtLeast(1_000_000L)
-        val decodeNs = (endNs - (firstTokenNs ?: endNs)).coerceAtLeast(1_000_000L)
-        val outputText = builder.toString()
-        val promptToks = estimateTokens(prompt)
-        val genToks = estimateTokens(outputText).coerceAtLeast(chunkCount).coerceAtLeast(1)
+            if (!hitStop && pendingBuffer.isNotEmpty()) {
+                val remainder = pendingBuffer.toString()
+                fullBuilder.append(remainder)
+                onTokenDelta(remainder)
+                pendingBuffer.clear()
+            }
 
-        var nativePrefill: Double? = null
-        var nativeDecode: Double? = null
-        var nativeTtftMs: Long? = null
-        runCatching {
-            val info = conv.getBenchmarkInfo()
-            if (info.lastPrefillTokensPerSecond > 0.0) nativePrefill = info.lastPrefillTokensPerSecond
-            if (info.lastDecodeTokensPerSecond > 0.0) nativeDecode = info.lastDecodeTokensPerSecond
-            if (info.timeToFirstTokenInSecond > 0.0) nativeTtftMs = (info.timeToFirstTokenInSecond * 1000.0).toLong()
-        }
+            val endNs = if (lastTokenNs > 0L) lastTokenNs else System.nanoTime()
+            val ttftNs = ((firstTokenNs ?: endNs) - sendStartNs).coerceAtLeast(1_000_000L)
+            val decodeNs = (endNs - (firstTokenNs ?: endNs)).coerceAtLeast(1_000_000L)
+            val outputText = fullBuilder.toString()
 
-        onUpdate(
-            ChatTurnUpdate(
-                textSoFar = outputText,
-                done = true,
-                decodeTps = nativeDecode ?: (max(1, genToks - 1) / (decodeNs / 1_000_000_000.0)).coerceAtLeast(0.1),
-                prefillTps = nativePrefill ?: (promptToks / (ttftNs / 1_000_000_000.0)).coerceAtLeast(0.1),
-                ttftMs = nativeTtftMs ?: (ttftNs / 1_000_000L)
+            if (!hitStop) {
+                chatTranscript.add("user" to finalPrompt)
+                chatTranscript.add("assistant" to outputText)
+            } else {
+                // Keep KV clean when truncated by external stop sequence
+                closeConversationOnlyUnsafe()
+            }
+
+            val estPromptTokens = estimateTokens((systemPrompt ?: "") + historyList.joinToString("") { it.second } + finalPrompt)
+            val estGenTokens = estimateTokens(outputText).coerceAtLeast(chunkCount).coerceAtLeast(1)
+
+            var nativePrefillTps: Double? = null
+            var nativeDecodeTps: Double? = null
+            var nativeTtftMs: Long? = null
+            var nativePrefillCount: Int? = null
+            var nativeDecodeCount: Int? = null
+            runCatching {
+                val info = conv.getBenchmarkInfo()
+                if (info.lastPrefillTokensPerSecond > 0.0) nativePrefillTps = info.lastPrefillTokensPerSecond
+                if (info.lastDecodeTokensPerSecond > 0.0) nativeDecodeTps = info.lastDecodeTokensPerSecond
+                if (info.timeToFirstTokenInSecond > 0.0) nativeTtftMs = (info.timeToFirstTokenInSecond * 1000.0).toLong()
+                if (info.lastPrefillTokenCount > 0) nativePrefillCount = info.lastPrefillTokenCount
+                if (info.lastDecodeTokenCount > 0) nativeDecodeCount = info.lastDecodeTokenCount
+            }
+
+            val pTokens = nativePrefillCount ?: estPromptTokens
+            val dTokens = nativeDecodeCount ?: estGenTokens
+            val ttftMs = nativeTtftMs ?: (ttftNs / 1_000_000L)
+            val decodeMs = (decodeNs / 1_000_000L).coerceAtLeast(1L)
+            val pTps = nativePrefillTps ?: (pTokens / (ttftNs / 1_000_000_000.0)).coerceAtLeast(0.1)
+            val dTps = nativeDecodeTps ?: (max(1, dTokens - 1) / (decodeNs / 1_000_000_000.0)).coerceAtLeast(0.1)
+
+            return ApiCompletionStats(
+                fullText = outputText,
+                promptTokens = pTokens,
+                generatedTokens = dTokens,
+                prefillTps = pTps,
+                decodeTps = dTps,
+                prefillMs = ttftMs,
+                decodeMs = decodeMs,
+                ttftMs = ttftMs,
+                finishReason = if (effMaxOut != null && dTokens >= effMaxOut) "length" else "stop"
             )
-        )
+    }
+
+    /**
+     * Raw prompt completion runner for `/completion` (llama.cpp native) and `/v1/completions`.
+     */
+    @OptIn(ExperimentalApi::class)
+    suspend fun runServerRawCompletion(
+        modelPath: String,
+        backendMode: BackendMode,
+        prompt: String,
+        config: TuningConfig,
+        sampling: ApiSamplingOverride,
+        onStatusEvent: () -> Unit,
+        onTokenDelta: (String) -> Unit
+    ): ApiCompletionStats = withContext(Dispatchers.IO) {
+        engineMutex.withLock {
+            applyNativeEngineFlags(config, hasNeuroPilotNpuCached())
+            val effectiveBackend = resolveChatEngineBackend(backendMode)
+            return@withLock runServerRawSingleUnlocked(
+                modelPath = modelPath,
+                effectiveBackend = effectiveBackend,
+                prompt = prompt,
+                config = config,
+                sampling = sampling,
+                onStatusEvent = onStatusEvent,
+                onTokenDelta = onTokenDelta
+            )
+        }
+    }
+
+    @OptIn(ExperimentalApi::class)
+    private suspend fun runServerRawSingleUnlocked(
+        modelPath: String,
+        effectiveBackend: BackendMode,
+        prompt: String,
+        config: TuningConfig,
+        sampling: ApiSamplingOverride,
+        onStatusEvent: () -> Unit,
+        onTokenDelta: (String) -> Unit
+    ): ApiCompletionStats {
+            val resolvedConfig = HybridOptimizer.resolveConfigForBackend(effectiveBackend, config)
+            applyNativeEngineFlags(resolvedConfig, hasNeuroPilotNpuCached())
+
+            val key = buildSessionKey(modelPath, effectiveBackend, resolvedConfig)
+            val shouldPinCpu = effectiveBackend == BackendMode.CPU && resolvedConfig.pinBigCoresOnly
+
+            if (chatSessionKey != key || chatEngine == null) {
+                closeChatSessionUnsafe()
+                onStatusEvent()
+                val specCfg = mapSpeculativeConfig(resolvedConfig)
+                val backend = when (effectiveBackend) {
+                    BackendMode.GPU -> Backend.GPU()
+                    else -> Backend.CPU(numOfThreads = resolvedConfig.cpuThreads)
+                }
+                val engine = Engine(
+                    EngineConfig(
+                        modelPath = modelPath,
+                        backend = backend,
+                        cacheDir = cacheDirFor(effectiveBackend, resolvedConfig),
+                        maxNumTokens = resolvedConfig.maxContextTokens,
+                        activationDataType = mapActivationType(resolvedConfig.activationType),
+                        speculativeDecodingConfig = specCfg
+                    )
+                )
+                withWorkerPriority(resolvedConfig.boostWorkerPriority) {
+                    if (shouldPinCpu) {
+                        CpuAffinityHelper.applyMaskToSelf(resolvedConfig.cpuAffinityMask)
+                    } else {
+                        CpuAffinityHelper.restoreAllCores()
+                    }
+                    engine.initialize()
+                    if (shouldPinCpu) {
+                        CpuAffinityHelper.applyMaskToSelf(resolvedConfig.cpuAffinityMask)
+                    }
+                }
+                chatEngine = engine
+                chatSessionKey = key
+            }
+
+            // Reset any chat conversation before raw session so KV doesn't conflict
+            closeConversationOnlyUnsafe()
+            val engine = chatEngine ?: throw IllegalStateException("Engine failed to stay initialized.")
+            val specCfg = mapSpeculativeConfig(config)
+            val effTopK = sampling.topK ?: config.topK
+            val effTopP = sampling.topP ?: config.topP.toDouble()
+            val effTemp = sampling.temperature ?: config.temperature.toDouble()
+            val effMaxOut = sampling.maxOutputTokens?.takeIf { it > 0 }
+
+            val sessionCfg = SessionConfig(
+                SamplerConfig(topK = effTopK, topP = effTopP, temperature = effTemp),
+                null,
+                specCfg.mode != SpeculativeDecodingMode.OFF,
+                specCfg,
+                effMaxOut,
+                false
+            )
+
+            val fullBuilder = StringBuilder()
+            val pendingBuffer = StringBuilder()
+            val stops = sampling.stopSequences.filter { it.isNotEmpty() }
+            val maxStopLen = stops.maxOfOrNull { it.length } ?: 0
+            var hitStop = false
+            val sendStartNs = System.nanoTime()
+            var prefillDoneNs = sendStartNs
+            var lastTokenNs = 0L
+            var chunkCount = 0
+
+            var nativePrefillTps: Double? = null
+            var nativeDecodeTps: Double? = null
+            var nativeTtftMs: Long? = null
+            var nativePrefillCount: Int? = null
+            var nativeDecodeCount: Int? = null
+
+            withWorkerPriority(config.boostWorkerPriority) {
+                engine.createSession(sessionCfg).use { session ->
+                    session.runPrefill(listOf(InputData.Text(prompt)))
+                    currentCoroutineContext().ensureActive()
+                    prefillDoneNs = System.nanoTime()
+                    onStatusEvent()
+                    runCatching {
+                        session.runDecodeAsync().collect { chunk ->
+                            currentCoroutineContext().ensureActive()
+                            if (hitStop) return@collect
+                            if (chunk.isNotEmpty()) {
+                                lastTokenNs = System.nanoTime()
+                                chunkCount++
+                                if (maxStopLen == 0) {
+                                    fullBuilder.append(chunk)
+                                    onTokenDelta(chunk)
+                                } else {
+                                    pendingBuffer.append(chunk)
+                                    val current = pendingBuffer.toString()
+                                    val matchedStop = stops.firstOrNull { current.contains(it) }
+                                    if (matchedStop != null) {
+                                        val cutIdx = current.indexOf(matchedStop)
+                                        val safeTail = current.substring(0, cutIdx)
+                                        if (safeTail.isNotEmpty()) {
+                                            fullBuilder.append(safeTail)
+                                            onTokenDelta(safeTail)
+                                        }
+                                        pendingBuffer.clear()
+                                        hitStop = true
+                                        runCatching { session.cancelProcess() }
+                                    } else {
+                                        val hold = (maxStopLen - 1).coerceAtLeast(0)
+                                        if (pendingBuffer.length > hold) {
+                                            val flushCount = pendingBuffer.length - hold
+                                            val toEmit = pendingBuffer.substring(0, flushCount)
+                                            pendingBuffer.delete(0, flushCount)
+                                            fullBuilder.append(toEmit)
+                                            onTokenDelta(toEmit)
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }.onFailure { err ->
+                        if (!hitStop) throw err
+                    }
+                    runCatching {
+                        val info = session.getBenchmarkInfo()
+                        if (info.lastPrefillTokensPerSecond > 0.0) nativePrefillTps = info.lastPrefillTokensPerSecond
+                        if (info.lastDecodeTokensPerSecond > 0.0) nativeDecodeTps = info.lastDecodeTokensPerSecond
+                        if (info.timeToFirstTokenInSecond > 0.0) nativeTtftMs = (info.timeToFirstTokenInSecond * 1000.0).toLong()
+                        if (info.lastPrefillTokenCount > 0) nativePrefillCount = info.lastPrefillTokenCount
+                        if (info.lastDecodeTokenCount > 0) nativeDecodeCount = info.lastDecodeTokenCount
+                    }
+                }
+            }
+
+            if (!hitStop && pendingBuffer.isNotEmpty()) {
+                val remainder = pendingBuffer.toString()
+                fullBuilder.append(remainder)
+                onTokenDelta(remainder)
+            }
+
+            val endNs = if (lastTokenNs > 0L) lastTokenNs else System.nanoTime()
+            val ttftNs = (prefillDoneNs - sendStartNs).coerceAtLeast(1_000_000L)
+            val decodeNs = (endNs - prefillDoneNs).coerceAtLeast(1_000_000L)
+            val outputText = fullBuilder.toString()
+            val pTokens = nativePrefillCount ?: estimateTokens(prompt)
+            val dTokens = nativeDecodeCount ?: estimateTokens(outputText).coerceAtLeast(chunkCount).coerceAtLeast(1)
+            val ttftMs = nativeTtftMs ?: (ttftNs / 1_000_000L)
+            val decodeMs = (decodeNs / 1_000_000L).coerceAtLeast(1L)
+
+            return ApiCompletionStats(
+                fullText = outputText,
+                promptTokens = pTokens,
+                generatedTokens = dTokens,
+                prefillTps = nativePrefillTps ?: (pTokens / (ttftNs / 1_000_000_000.0)).coerceAtLeast(0.1),
+                decodeTps = nativeDecodeTps ?: (max(1, dTokens - 1) / (decodeNs / 1_000_000_000.0)).coerceAtLeast(0.1),
+                prefillMs = ttftMs,
+                decodeMs = decodeMs,
+                ttftMs = ttftMs,
+                finishReason = if (effMaxOut != null && dTokens >= effMaxOut) "length" else "stop"
+            )
+    }
+
+    private fun normalizeRole(raw: String): String = when (raw.trim().lowercase()) {
+        "assistant", "model" -> "assistant"
+        else -> "user"
     }
 
     fun findExistingImportedModel(): ImportedModelInfo? {
@@ -509,35 +1278,56 @@ class LiteRtLmRunner(private val context: Context) {
         config: TuningConfig,
         onProgress: (InferenceProgress) -> Unit
     ): InferenceResult = withContext(Dispatchers.IO) {
+        engineMutex.withLock {
+            runSingleBackendUnlocked(modelPath, mode, prompt, config, onProgress)
+        }
+    }
+
+    private suspend fun runSingleBackendUnlocked(
+        modelPath: String,
+        mode: BackendMode,
+        prompt: String,
+        config: TuningConfig,
+        onProgress: (InferenceProgress) -> Unit
+    ): InferenceResult {
         val snapStart = HardwareTelemetryProbe.capture(context)
         val promptTokensEst = estimateTokens(prompt)
         closeChatSessionUnsafe()
         applyNativeEngineFlags(config, snapStart.hasNeuroPilotNpu)
 
-        when (mode) {
-            BackendMode.CPU -> executeSingleEngine(
-                modelPath = modelPath,
-                mode = BackendMode.CPU,
-                backend = Backend.CPU(numOfThreads = config.cpuThreads),
-                prompt = prompt,
-                promptTokensEst = promptTokensEst,
-                config = config,
-                snapStart = snapStart,
-                handoffMs = null,
-                onProgress = onProgress
-            )
+        return when (mode) {
+            BackendMode.CPU -> {
+                val cpuCfg = HybridOptimizer.resolveCpuDecodeConfig(config)
+                applyNativeEngineFlags(cpuCfg, snapStart.hasNeuroPilotNpu)
+                executeSingleEngine(
+                    modelPath = modelPath,
+                    mode = BackendMode.CPU,
+                    backend = Backend.CPU(numOfThreads = cpuCfg.cpuThreads),
+                    prompt = prompt,
+                    promptTokensEst = promptTokensEst,
+                    config = cpuCfg,
+                    snapStart = snapStart,
+                    handoffMs = null,
+                    onProgress = onProgress
+                )
+            }
 
-            BackendMode.GPU -> executeSingleEngine(
-                modelPath = modelPath,
-                mode = BackendMode.GPU,
-                backend = Backend.GPU(),
-                prompt = prompt,
-                promptTokensEst = promptTokensEst,
-                config = config,
-                snapStart = snapStart,
-                handoffMs = null,
-                onProgress = onProgress
-            )
+            BackendMode.GPU -> {
+                val gpuCfg = HybridOptimizer.resolveGpuPrefillConfig(config)
+                applyNativeEngineFlags(gpuCfg, snapStart.hasNeuroPilotNpu)
+                CpuAffinityHelper.restoreAllCores()
+                executeSingleEngine(
+                    modelPath = modelPath,
+                    mode = BackendMode.GPU,
+                    backend = Backend.GPU(),
+                    prompt = prompt,
+                    promptTokensEst = promptTokensEst,
+                    config = gpuCfg,
+                    snapStart = snapStart,
+                    handoffMs = null,
+                    onProgress = onProgress
+                )
+            }
 
             BackendMode.HYBRID -> executeHybridSplit(
                 modelPath = modelPath,
@@ -589,9 +1379,17 @@ class LiteRtLmRunner(private val context: Context) {
             )
         }
 
+        val shouldPinCpu = (mode == BackendMode.CPU || mode == BackendMode.HYBRID) && config.pinBigCoresOnly
         val engine = Engine(engineConfig)
         try {
+            if (shouldPinCpu) {
+                CpuAffinityHelper.applyMaskToSelf(config.cpuAffinityMask)
+            }
             engine.initialize()
+            if (shouldPinCpu) {
+                // Pin spawned XNNPACK/YNNPACK threadpool workers strictly to Dimensity 8300-Ultra big cores
+                CpuAffinityHelper.applyMaskToSelf(config.cpuAffinityMask)
+            }
             currentCoroutineContext().ensureActive()
             val wallLoadMs = (System.nanoTime() - loadStartNs) / 1_000_000L
 
@@ -669,16 +1467,18 @@ class LiteRtLmRunner(private val context: Context) {
                     }
                 }
             } else {
+                val thinkingCfg = ThinkingConfig(enableThinking = config.enableThinking)
                 val conversationConfig = ConversationConfig(
                     systemInstruction = Contents.of(
                         "You are running on-device via LiteRT-LM for a benchmark. Answer concisely and directly."
                     ),
                     samplerConfig = samplerCfg,
-                    speculativeDecodingConfig = speculativeCfg
+                    speculativeDecodingConfig = speculativeCfg,
+                    thinkingConfig = thinkingCfg
                 )
 
                 engine.createConversation(conversationConfig).use { conversation ->
-                    conversation.sendMessageAsync(prompt).collect { chunk ->
+                    conversation.sendMessageAsync(prompt, thinkingConfig = thinkingCfg).collect { chunk ->
                         currentCoroutineContext().ensureActive()
                         val textChunk = chunk.toString()
                         if (textChunk.isNotEmpty()) {
@@ -752,13 +1552,17 @@ class LiteRtLmRunner(private val context: Context) {
             )
         } finally {
             runCatching { engine.close() }
+            if (shouldPinCpu) {
+                CpuAffinityHelper.restoreAllCores()
+            }
         }
     }
 
     /**
-     * Explicit GPU-prefill -> handoff -> CPU-decode hybrid pipeline.
+     * Explicit GPU-prefill (IR • FP16) -> handoff -> CPU-decode (YNN • 3T • AUTO) hybrid pipeline.
      * Single-backend .litertlm Engine instances cannot share raw GPU KV pointers across Kotlin,
-     * so we honestly measure GPU prefill burst (stopping after first token), swap latency, and tuned CPU decode.
+     * so each phase uses its own winning native flags and separate disk cache (gpu_ir_float16 vs cpu_ynn_auto).
+     * Phase 1 uses raw Session.runPrefill to avoid ConversationConfig/template overhead during the GPU burst.
      */
     @OptIn(ExperimentalApi::class)
     private suspend fun executeHybridSplit(
@@ -770,49 +1574,60 @@ class LiteRtLmRunner(private val context: Context) {
         onProgress: (InferenceProgress) -> Unit
     ): InferenceResult {
         onProgress(InferenceProgress(phase = SlotRunPhase.LOADING_ENGINE))
+        val gpuConfig = HybridOptimizer.resolveGpuPrefillConfig(config)
+        val cpuConfig = HybridOptimizer.resolveCpuDecodeConfig(config)
         val gpuLoadStartNs = System.nanoTime()
         var gpuPrefillTps: Double? = null
         var gpuPrefillCount: Int? = null
         var gpuPrefillWallMs = 0L
         var gpuLoadMs = 0L
-        val speculativeCfg = mapSpeculativeConfig(config)
+        var gpuMarks: String? = null
+        val gpuSpecCfg = mapSpeculativeConfig(gpuConfig)
+
+        applyNativeEngineFlags(gpuConfig, snapStart.hasNeuroPilotNpu)
+        CpuAffinityHelper.restoreAllCores()
 
         val gpuEngine = Engine(
             EngineConfig(
                 modelPath = modelPath,
                 backend = Backend.GPU(),
-                cacheDir = cacheDirFor(BackendMode.GPU, config),
-                maxNumTokens = config.maxContextTokens,
-                activationDataType = mapActivationType(config.activationType),
-                speculativeDecodingConfig = speculativeCfg
+                cacheDir = cacheDirFor(BackendMode.GPU, gpuConfig),
+                maxNumTokens = gpuConfig.maxContextTokens,
+                activationDataType = mapActivationType(gpuConfig.activationType),
+                speculativeDecodingConfig = gpuSpecCfg
             )
         )
         try {
-            gpuEngine.initialize()
-            gpuLoadMs = (System.nanoTime() - gpuLoadStartNs) / 1_000_000L
-            currentCoroutineContext().ensureActive()
+            withWorkerPriority(gpuConfig.boostWorkerPriority) {
+                gpuEngine.initialize()
+                gpuLoadMs = (System.nanoTime() - gpuLoadStartNs) / 1_000_000L
+                currentCoroutineContext().ensureActive()
 
-            onProgress(InferenceProgress(phase = SlotRunPhase.PREFILLING, loadTimeMs = gpuLoadMs))
-            val prefillStartNs = System.nanoTime()
-            gpuEngine.createConversation(
-                ConversationConfig(
-                    systemInstruction = Contents.of("Compress intent into a single short seed token."),
-                    samplerConfig = SamplerConfig(topK = 1, topP = 1.0, temperature = 0.0),
-                    speculativeDecodingConfig = speculativeCfg
+                onProgress(InferenceProgress(phase = SlotRunPhase.PREFILLING, loadTimeMs = gpuLoadMs))
+                val prefillStartNs = System.nanoTime()
+                val sessionCfg = SessionConfig(
+                    SamplerConfig(topK = 1, topP = 1.0, temperature = 0.0),
+                    null,
+                    gpuSpecCfg.mode != SpeculativeDecodingMode.OFF,
+                    gpuSpecCfg,
+                    1,
+                    false
                 )
-            ).use { conv ->
-                conv.sendMessageAsync(prompt).firstOrNull { chunk ->
-                    currentCoroutineContext().ensureActive()
-                    chunk.toString().isNotEmpty()
-                }
-                gpuPrefillWallMs = (System.nanoTime() - prefillStartNs) / 1_000_000L
-                runCatching {
-                    val info = conv.getBenchmarkInfo()
-                    if (info.lastPrefillTokensPerSecond > 0.0) {
-                        gpuPrefillTps = info.lastPrefillTokensPerSecond
-                    }
-                    if (info.lastPrefillTokenCount > 0) {
-                        gpuPrefillCount = info.lastPrefillTokenCount
+                gpuEngine.createSession(sessionCfg).use { session ->
+                    session.runPrefill(listOf(InputData.Text(prompt)))
+                    gpuPrefillWallMs = (System.nanoTime() - prefillStartNs) / 1_000_000L
+                    runCatching {
+                        val info = session.getBenchmarkInfo()
+                        if (info.lastPrefillTokensPerSecond > 0.0) {
+                            gpuPrefillTps = info.lastPrefillTokensPerSecond
+                        }
+                        if (info.lastPrefillTokenCount > 0) {
+                            gpuPrefillCount = info.lastPrefillTokenCount
+                        }
+                        if (info.markDurationsInSecond.isNotEmpty()) {
+                            gpuMarks = "GPU ${gpuConfig.activationType.label}: " +
+                                info.markDurationsInSecond.entries.joinToString(" • ") { (k, v) -> "$k=${(v * 1000.0).toInt()}ms" }
+                        }
                     }
                 }
             }
@@ -824,15 +1639,19 @@ class LiteRtLmRunner(private val context: Context) {
         val handoffStartNs = System.nanoTime()
         onProgress(InferenceProgress(phase = SlotRunPhase.HANDOFF, loadTimeMs = gpuLoadMs))
 
+        // Switch native flags cleanly to the winning CPU decode configuration (YNN • 3T • AUTO • 0xf0)
+        applyNativeEngineFlags(cpuConfig, snapStart.hasNeuroPilotNpu)
+
         val cpuResult = executeSingleEngine(
             modelPath = modelPath,
             mode = BackendMode.HYBRID,
-            backend = Backend.CPU(numOfThreads = config.cpuThreads),
+            backend = Backend.CPU(numOfThreads = cpuConfig.cpuThreads),
             prompt = prompt,
             promptTokensEst = promptTokensEst,
-            config = config,
+            config = cpuConfig,
             snapStart = snapStart,
             handoffMs = (System.nanoTime() - handoffStartNs) / 1_000_000L,
+            forceRawSession = true,
             onProgress = onProgress
         )
 
@@ -842,6 +1661,11 @@ class LiteRtLmRunner(private val context: Context) {
         } else {
             cpuResult.prefillTps
         }
+        val combinedMarks = listOfNotNull(
+            "Split: ${if (gpuConfig.gpuUseIrModel) "IR" else "Std"} ${gpuConfig.activationType.label} -> ${if (cpuConfig.enableYnnpack) "YNN" else "XNN"} ${cpuConfig.cpuThreads}T ${cpuConfig.cpuActivationType.label}",
+            gpuMarks,
+            cpuResult.nativeMarksSummary
+        ).joinToString(" | ")
 
         return cpuResult.copy(
             backendMode = BackendMode.HYBRID,
@@ -850,7 +1674,8 @@ class LiteRtLmRunner(private val context: Context) {
             loadTimeMs = gpuLoadMs + cpuResult.loadTimeMs,
             ttftMs = gpuPrefillWallMs + measuredHandoffMs,
             handoffMs = measuredHandoffMs,
-            isNativeBenchmark = gpuPrefillTps != null || cpuResult.isNativeBenchmark
+            isNativeBenchmark = gpuPrefillTps != null || cpuResult.isNativeBenchmark,
+            nativeMarksSummary = combinedMarks
         )
     }
 
@@ -946,36 +1771,38 @@ class LiteRtLmRunner(private val context: Context) {
         prefillTokens: Int,
         decodeTokens: Int
     ): InferenceResult = withContext(Dispatchers.IO) {
-        closeChatSessionUnsafe()
-        val snapStart = HardwareTelemetryProbe.capture(context)
-        val tuned = baseConfig.copy(
-            preferredBackend = BackendMode.GPU,
-            gpuUseIrModel = candidate.gpuUseIrModel,
-            activationType = candidate.activationType,
-            speculativeMode = candidate.speculativeMode,
-            filterKvChannels = candidate.filterKvChannels,
-            maxContextTokens = candidate.maxContextTokens,
-            enableDiskCache = true,
-            boostWorkerPriority = true,
-            useRawSessionPath = true
-        )
-        applyNativeEngineFlags(tuned, snapStart.hasNeuroPilotNpu)
+        engineMutex.withLock {
+            closeChatSessionUnsafe()
+            val snapStart = HardwareTelemetryProbe.capture(context)
+            val tuned = baseConfig.copy(
+                preferredBackend = BackendMode.GPU,
+                gpuUseIrModel = candidate.gpuUseIrModel,
+                activationType = candidate.activationType,
+                speculativeMode = candidate.speculativeMode,
+                filterKvChannels = candidate.filterKvChannels,
+                maxContextTokens = candidate.maxContextTokens,
+                enableDiskCache = true,
+                boostWorkerPriority = true,
+                useRawSessionPath = true
+            )
+            applyNativeEngineFlags(tuned, snapStart.hasNeuroPilotNpu)
 
-        val prompt = buildSyntheticPrefillPrompt(prefillTokens)
-        executeSingleEngine(
-            modelPath = modelPath,
-            mode = BackendMode.GPU,
-            backend = Backend.GPU(),
-            prompt = prompt,
-            promptTokensEst = prefillTokens,
-            config = tuned,
-            snapStart = snapStart,
-            handoffMs = null,
-            maxOutputTokens = decodeTokens,
-            forceRawSession = true,
-            useGreedySampler = candidate.useGreedySampler,
-            onProgress = {}
-        )
+            val prompt = buildSyntheticPrefillPrompt(prefillTokens)
+            executeSingleEngine(
+                modelPath = modelPath,
+                mode = BackendMode.GPU,
+                backend = Backend.GPU(),
+                prompt = prompt,
+                promptTokensEst = prefillTokens,
+                config = tuned,
+                snapStart = snapStart,
+                handoffMs = null,
+                maxOutputTokens = decodeTokens,
+                forceRawSession = true,
+                useGreedySampler = candidate.useGreedySampler,
+                onProgress = {}
+            )
+        }
     }
 
     private fun buildSyntheticPrefillPrompt(targetTokens: Int): String {
@@ -988,6 +1815,200 @@ class LiteRtLmRunner(private val context: Context) {
         }
         sb.append("Summarize the key bottleneck in three concise technical points.")
         return sb.toString()
+    }
+
+    data class CpuCandidateRunResult(
+        val inference: InferenceResult,
+        val bigCoreAvgMhz: Int?,
+        val affinityResult: String
+    )
+
+    /**
+     * 8-config sweep tailored specifically for Poco X6 Pro 5G (Dimensity 8300-Ultra / MT6897):
+     * 1x Cortex-A715 Prime (3.35 GHz) + 3x Cortex-A715 (3.20 GHz) + 4x Cortex-A510 (2.2 GHz).
+     * Goal: eliminate A510 barrier stragglers & weight-read overhead to break 20+ t/s decode.
+     */
+    fun buildCpuTuneCandidates(
+        baseConfig: TuningConfig,
+        prefillTokens: Int,
+        decodeTokens: Int,
+        hasSpeculativeSupport: Boolean
+    ): List<CpuTuneCandidate> {
+        val safeCtx = max(baseConfig.maxContextTokens, prefillTokens + decodeTokens + 512)
+        val compactCtx = max(1536, prefillTokens + decodeTokens + 128)
+        return listOf(
+            CpuTuneCandidate(
+                id = "xnn_4t_auto",
+                label = "XNN • 4T • AUTO",
+                detail = "XNNPACK qdu8_bf16_qb4w • pinned 4× A715 (0xf0)",
+                enableYnnpack = false,
+                cpuThreads = 4,
+                activationType = EngineActivationType.AUTO,
+                speculativeMode = SpeculativeMode.OFF,
+                filterKvChannels = false,
+                maxContextTokens = safeCtx,
+                affinityMask = CpuAffinityHelper.MASK_BIG_4_CORES
+            ),
+            CpuTuneCandidate(
+                id = "ynn_4t_auto",
+                label = "YNN • 4T • AUTO",
+                detail = "LiteRT-LM 0.21 YNNPACK • pinned 4× A715 (0xf0)",
+                enableYnnpack = true,
+                cpuThreads = 4,
+                activationType = EngineActivationType.AUTO,
+                speculativeMode = SpeculativeMode.OFF,
+                filterKvChannels = false,
+                maxContextTokens = safeCtx,
+                affinityMask = CpuAffinityHelper.MASK_BIG_4_CORES
+            ),
+            CpuTuneCandidate(
+                id = "ynn_4t_int8",
+                label = "YNN • 4T • INT8+KV",
+                detail = "YNNPACK • INT8 activations + KV trim • 4× A715",
+                enableYnnpack = true,
+                cpuThreads = 4,
+                activationType = EngineActivationType.INT8,
+                speculativeMode = SpeculativeMode.OFF,
+                filterKvChannels = true,
+                maxContextTokens = safeCtx,
+                affinityMask = CpuAffinityHelper.MASK_BIG_4_CORES
+            ),
+            CpuTuneCandidate(
+                id = "xnn_4t_int8",
+                label = "XNN • 4T • INT8+KV",
+                detail = "XNNPACK • INT8 activations + KV trim • 4× A715",
+                enableYnnpack = false,
+                cpuThreads = 4,
+                activationType = EngineActivationType.INT8,
+                speculativeMode = SpeculativeMode.OFF,
+                filterKvChannels = true,
+                maxContextTokens = safeCtx,
+                affinityMask = CpuAffinityHelper.MASK_BIG_4_CORES
+            ),
+            CpuTuneCandidate(
+                id = "ynn_3t_auto",
+                label = "YNN • 3T • Headroom",
+                detail = "3× A715 worker threads • 1× A715 free for OS/GC",
+                enableYnnpack = true,
+                cpuThreads = 3,
+                activationType = EngineActivationType.AUTO,
+                speculativeMode = SpeculativeMode.OFF,
+                filterKvChannels = true,
+                maxContextTokens = safeCtx,
+                affinityMask = CpuAffinityHelper.MASK_BIG_4_CORES
+            ),
+            CpuTuneCandidate(
+                id = "xnn_3t_auto",
+                label = "XNN • 3T • Headroom",
+                detail = "Low-barrier 3T XNNPACK • 4× A715 pinned",
+                enableYnnpack = false,
+                cpuThreads = 3,
+                activationType = EngineActivationType.AUTO,
+                speculativeMode = SpeculativeMode.OFF,
+                filterKvChannels = true,
+                maxContextTokens = safeCtx,
+                affinityMask = CpuAffinityHelper.MASK_BIG_4_CORES
+            ),
+            CpuTuneCandidate(
+                id = "ynn_6t_kv",
+                label = "YNN • 6T • Hybrid Cluster",
+                detail = "4× A715 + 2× A510 (0xfc) • tests A510 help vs barrier",
+                enableYnnpack = true,
+                cpuThreads = 6,
+                activationType = EngineActivationType.AUTO,
+                speculativeMode = SpeculativeMode.OFF,
+                filterKvChannels = true,
+                maxContextTokens = safeCtx,
+                affinityMask = CpuAffinityHelper.MASK_6_CORES
+            ),
+            if (hasSpeculativeSupport) {
+                CpuTuneCandidate(
+                    id = "cpu_mtp_4t",
+                    label = "MTP • 4T • Adaptive",
+                    detail = "Speculative decoding on 4× A715 (20–30+ t/s target)",
+                    enableYnnpack = true,
+                    cpuThreads = 4,
+                    activationType = EngineActivationType.AUTO,
+                    speculativeMode = SpeculativeMode.ADAPTIVE,
+                    filterKvChannels = true,
+                    maxContextTokens = compactCtx,
+                    affinityMask = CpuAffinityHelper.MASK_BIG_4_CORES
+                )
+            } else {
+                CpuTuneCandidate(
+                    id = "xnn_4t_compact",
+                    label = "XNN • 4T • Compact KV",
+                    detail = "Tight ${compactCtx}-tok KV buffer • lower L3/RAM churn",
+                    enableYnnpack = false,
+                    cpuThreads = 4,
+                    activationType = EngineActivationType.AUTO,
+                    speculativeMode = SpeculativeMode.OFF,
+                    filterKvChannels = true,
+                    maxContextTokens = compactCtx,
+                    affinityMask = CpuAffinityHelper.MASK_BIG_4_CORES
+                )
+            }
+        )
+    }
+
+    suspend fun runSingleCpuCandidate(
+        modelPath: String,
+        candidate: CpuTuneCandidate,
+        baseConfig: TuningConfig,
+        prefillTokens: Int,
+        decodeTokens: Int,
+        pinBigCores: Boolean
+    ): CpuCandidateRunResult = withContext(Dispatchers.IO) {
+        engineMutex.withLock {
+            closeChatSessionUnsafe()
+            val snapStart = HardwareTelemetryProbe.capture(context)
+            val tuned = baseConfig.copy(
+                preferredBackend = BackendMode.CPU,
+                cpuThreads = candidate.cpuThreads,
+                enableYnnpack = candidate.enableYnnpack,
+                activationType = candidate.activationType,
+                speculativeMode = candidate.speculativeMode,
+                filterKvChannels = candidate.filterKvChannels,
+                maxContextTokens = candidate.maxContextTokens,
+                enableDiskCache = true,
+                boostWorkerPriority = true,
+                pinBigCoresOnly = pinBigCores,
+                cpuAffinityMask = candidate.affinityMask,
+                useRawSessionPath = true
+            )
+            applyNativeEngineFlags(tuned, snapStart.hasNeuroPilotNpu)
+
+            val affinityStatus = if (pinBigCores) {
+                CpuAffinityHelper.applyMaskToSelf(candidate.affinityMask)
+            } else {
+                "${CpuAffinityHelper.readAllowedCpusList().ifEmpty { "0-7" }} (UNPINNED)"
+            }
+            val mhzStart = CpuAffinityHelper.readBigCoreAvgMhz()
+            val prompt = buildSyntheticPrefillPrompt(prefillTokens)
+
+            val result = executeSingleEngine(
+                modelPath = modelPath,
+                mode = BackendMode.CPU,
+                backend = Backend.CPU(numOfThreads = candidate.cpuThreads),
+                prompt = prompt,
+                promptTokensEst = prefillTokens,
+                config = tuned,
+                snapStart = snapStart,
+                handoffMs = null,
+                maxOutputTokens = decodeTokens,
+                forceRawSession = true,
+                useGreedySampler = candidate.useGreedySampler,
+                onProgress = {}
+            )
+            val mhzEnd = CpuAffinityHelper.readBigCoreAvgMhz()
+            val avgMhz = listOfNotNull(mhzStart, mhzEnd).takeIf { it.isNotEmpty() }?.average()?.toInt()
+
+            CpuCandidateRunResult(
+                inference = result,
+                bigCoreAvgMhz = avgMhz,
+                affinityResult = affinityStatus
+            )
+        }
     }
 
     private fun estimateTokens(text: String): Int {

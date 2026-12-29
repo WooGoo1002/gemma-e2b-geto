@@ -1,5 +1,7 @@
 package com.example.ui.components
 
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -15,7 +17,10 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.Bolt
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.CleaningServices
+import androidx.compose.material.icons.rounded.ExpandLess
+import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -28,6 +33,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -54,6 +60,8 @@ fun GpuLabCard(
     diagnostics: ModelDiagnostics?,
     tuningConfig: TuningConfig,
     tuneState: GpuAutoTuneState,
+    expanded: Boolean,
+    onToggleExpanded: () -> Unit,
     onPrefillTokensChange: (Int) -> Unit,
     onToggleRawSession: () -> Unit,
     onToggleBoostPriority: () -> Unit,
@@ -64,6 +72,7 @@ fun GpuLabCard(
     modifier: Modifier = Modifier
 ) {
     val colorScheme = MaterialTheme.colorScheme
+    val activeSummary = "${if (tuningConfig.gpuUseIrModel) "IR" else "Std"} • ${tuningConfig.activationType.label}${if (tuningConfig.filterKvChannels) " • KV-" else ""}"
 
     Surface(
         shape = MaterialTheme.shapes.large,
@@ -71,13 +80,15 @@ fun GpuLabCard(
         tonalElevation = 1.dp,
         modifier = modifier.fillMaxWidth()
     ) {
-        Column(
-            modifier = Modifier.padding(16.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            // Header
+        Column(modifier = Modifier.fillMaxWidth()) {
+            // Collapsible Header
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .minimumInteractiveComponentSize()
+                    .clickable(onClick = onToggleExpanded)
+                    .padding(horizontal = 16.dp, vertical = 14.dp)
+                    .testTag("gpu_lab_header"),
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
@@ -99,188 +110,212 @@ fun GpuLabCard(
                             color = colorScheme.onSurface
                         )
                         Text(
-                            text = "Mali-G615 graph, precision, cache & raw Session sweep",
+                            text = if (tuneState.isRunning) {
+                                tuneState.progressLabel.ifBlank { "Sweep running…" }
+                            } else {
+                                "$activeSummary • Tap to ${if (expanded) "collapse" else "quick-set or sweep"}"
+                            },
                             style = MaterialTheme.typography.bodySmall,
-                            color = colorScheme.onSurfaceVariant,
+                            color = if (tuneState.isRunning) colorScheme.tertiary else colorScheme.onSurfaceVariant,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
                     }
                 }
-                StatusPill(
-                    text = "CACHE ${String.format("%.0f", diagnostics?.gpuCacheSizeMb ?: 0.0)} MB",
-                    containerColor = colorScheme.surfaceContainerHighest,
-                    contentColor = colorScheme.onSurfaceVariant
-                )
-            }
-
-            // Real ModelInfo diagnostics chips
-            if (diagnostics != null) {
-                FlowRow(
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalArrangement = Arrangement.spacedBy(6.dp)
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
-                    if (diagnostics.maxContextTokens > 0) {
-                        StatusPill(
-                            text = "CTX ${diagnostics.maxContextTokens}${if (diagnostics.isDynamicContext) " DYN" else ""}",
-                            containerColor = colorScheme.surfaceContainer,
-                            contentColor = colorScheme.onSurface
-                        )
-                    }
                     StatusPill(
-                        text = if (diagnostics.hasSpeculativeSupport) "MTP SUPPORTED" else "NO MTP",
-                        containerColor = if (diagnostics.hasSpeculativeSupport) {
-                            colorScheme.tertiaryContainer
+                        text = if (tuneState.isRunning) {
+                            "${tuneState.completedCount}/${tuneState.totalCount}"
                         } else {
-                            colorScheme.surfaceContainer
+                            "CACHE ${String.format("%.0f", diagnostics?.gpuCacheSizeMb ?: 0.0)} MB"
                         },
-                        contentColor = if (diagnostics.hasSpeculativeSupport) {
-                            colorScheme.onTertiaryContainer
-                        } else {
-                            colorScheme.onSurfaceVariant
-                        }
+                        containerColor = if (tuneState.isRunning) colorScheme.tertiaryContainer else colorScheme.surfaceContainerHighest,
+                        contentColor = if (tuneState.isRunning) colorScheme.onTertiaryContainer else colorScheme.onSurfaceVariant
                     )
-                    if (diagnostics.supportedTextBackends.isNotEmpty()) {
-                        StatusPill(
-                            text = diagnostics.supportedTextBackends.joinToString("/"),
-                            containerColor = colorScheme.surfaceContainer,
-                            contentColor = colorScheme.onSurfaceVariant
-                        )
-                    }
-                    if (diagnostics.minRuntimeVersion.isNotBlank()) {
-                        StatusPill(
-                            text = "MIN RT ${diagnostics.minRuntimeVersion}",
-                            containerColor = colorScheme.surfaceContainer,
-                            contentColor = colorScheme.onSurfaceVariant
-                        )
-                    }
+                    Icon(
+                        imageVector = if (expanded) Icons.Rounded.ExpandLess else Icons.Rounded.ExpandMore,
+                        contentDescription = if (expanded) "Collapse GPU lab" else "Expand GPU lab",
+                        tint = colorScheme.onSurfaceVariant
+                    )
                 }
             }
 
-            // Standardized prefill size & runtime switches
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Text(
-                    text = "Prefill target:",
-                    style = MaterialTheme.typography.labelMedium,
-                    color = colorScheme.onSurfaceVariant
-                )
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    PREFILL_SIZES.forEach { size ->
-                        FilterChip(
-                            selected = tuningConfig.benchmarkPrefillTokens == size,
-                            onClick = { onPrefillTokensChange(size) },
-                            label = { Text("${size} tok") },
-                            enabled = !tuneState.isRunning,
-                            modifier = Modifier.testTag("gpu_prefill_$size")
-                        )
-                    }
-                }
-            }
-
-            FlowRow(
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalArrangement = Arrangement.spacedBy(4.dp)
-            ) {
-                FilterChip(
-                    selected = tuningConfig.boostWorkerPriority,
-                    onClick = onToggleBoostPriority,
-                    label = { Text("Urgent Thread Priority") },
-                    modifier = Modifier.testTag("toggle_urgent_priority")
-                )
-                FilterChip(
-                    selected = tuningConfig.useRawSessionPath,
-                    onClick = onToggleRawSession,
-                    label = { Text("Raw Session Path") },
-                    modifier = Modifier.testTag("toggle_raw_session")
-                )
-            }
-
-            // Sweep Controls
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                if (tuneState.isRunning) {
-                    Button(
-                        onClick = onStopAutoTune,
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = colorScheme.error,
-                            contentColor = colorScheme.onError
-                        ),
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(48.dp)
-                            .testTag("gpu_autotune_stop")
-                    ) {
-                        Icon(Icons.Rounded.Stop, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text(stringResource(R.string.btn_stop))
-                    }
-                } else {
-                    Button(
-                        onClick = onStartAutoTune,
-                        enabled = modelReady,
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = colorScheme.tertiary,
-                            contentColor = colorScheme.onTertiary
-                        ),
-                        modifier = Modifier
-                            .weight(1f)
-                            .height(48.dp)
-                            .testTag("gpu_autotune_start")
-                    ) {
-                        Icon(Icons.Rounded.AutoFixHigh, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("${stringResource(R.string.btn_gpu_autotune)} (6× Sweep)")
-                    }
-                }
-
-                OutlinedButton(
-                    onClick = onClearCache,
-                    enabled = !tuneState.isRunning && (diagnostics?.gpuCacheSizeMb ?: 0.0) > 0.05,
-                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
-                    modifier = Modifier
-                        .height(48.dp)
-                        .testTag("gpu_clear_cache")
+            AnimatedVisibility(visible = expanded) {
+                Column(
+                    modifier = Modifier.padding(start = 16.dp, end = 16.dp, bottom = 16.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
-                    Icon(Icons.Rounded.CleaningServices, contentDescription = stringResource(R.string.btn_clear_cache), modifier = Modifier.size(18.dp))
-                }
-            }
+                    // Real ModelInfo diagnostics chips
+                    if (diagnostics != null) {
+                        FlowRow(
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            if (diagnostics.maxContextTokens > 0) {
+                                StatusPill(
+                                    text = "CTX ${diagnostics.maxContextTokens}${if (diagnostics.isDynamicContext) " DYN" else ""}",
+                                    containerColor = colorScheme.surfaceContainer,
+                                    contentColor = colorScheme.onSurface
+                                )
+                            }
+                            StatusPill(
+                                text = if (diagnostics.hasSpeculativeSupport) "MTP SUPPORTED" else "NO MTP",
+                                containerColor = if (diagnostics.hasSpeculativeSupport) {
+                                    colorScheme.tertiaryContainer
+                                } else {
+                                    colorScheme.surfaceContainer
+                                },
+                                contentColor = if (diagnostics.hasSpeculativeSupport) {
+                                    colorScheme.onTertiaryContainer
+                                } else {
+                                    colorScheme.onSurfaceVariant
+                                }
+                            )
+                            if (diagnostics.supportedTextBackends.isNotEmpty()) {
+                                StatusPill(
+                                    text = diagnostics.supportedTextBackends.joinToString("/"),
+                                    containerColor = colorScheme.surfaceContainer,
+                                    contentColor = colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
 
-            if (tuneState.isRunning || tuneState.progressLabel.isNotBlank()) {
-                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                    if (tuneState.isRunning && tuneState.totalCount > 0) {
-                        LinearProgressIndicator(
-                            progress = { tuneState.completedCount.toFloat() / tuneState.totalCount.toFloat() },
-                            color = colorScheme.tertiary,
-                            modifier = Modifier.fillMaxWidth()
+                    // Instant runtime switches
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        FilterChip(
+                            selected = tuningConfig.boostWorkerPriority,
+                            onClick = onToggleBoostPriority,
+                            label = { Text("Urgent Priority") },
+                            modifier = Modifier.testTag("toggle_urgent_priority")
+                        )
+                        FilterChip(
+                            selected = tuningConfig.useRawSessionPath,
+                            onClick = onToggleRawSession,
+                            label = { Text("Raw Session Path") },
+                            modifier = Modifier.testTag("toggle_raw_session")
                         )
                     }
-                    Text(
-                        text = tuneState.progressLabel,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = colorScheme.onSurfaceVariant
-                    )
-                }
-            }
 
-            // Sweep Results Matrix
-            if (tuneState.candidates.isNotEmpty()) {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    tuneState.candidates.forEach { candidate ->
-                        val isBestPrefill = candidate.id == tuneState.bestPrefillId
-                        val isBestDecode = candidate.id == tuneState.bestDecodeId
-                        GpuCandidateRow(
-                            candidate = candidate,
-                            isBestPrefill = isBestPrefill,
-                            isBestDecode = isBestDecode,
-                            onApply = { onApplyCandidate(candidate) }
+                    // Instant-Apply GPU Configs (no sweep required!)
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        Text(
+                            text = "Quick Apply GPU Profile (no test required)",
+                            style = MaterialTheme.typography.labelLarge,
+                            color = colorScheme.onSurface
                         )
+                        tuneState.candidates.forEach { candidate ->
+                            val isActive = tuningConfig.gpuUseIrModel == candidate.gpuUseIrModel &&
+                                tuningConfig.activationType == candidate.activationType &&
+                                tuningConfig.filterKvChannels == candidate.filterKvChannels &&
+                                tuningConfig.speculativeMode == candidate.speculativeMode
+                            GpuCandidateRow(
+                                candidate = candidate,
+                                isActive = isActive,
+                                isBestPrefill = candidate.id == tuneState.bestPrefillId,
+                                isBestDecode = candidate.id == tuneState.bestDecodeId,
+                                onApply = { onApplyCandidate(candidate) }
+                            )
+                        }
+                    }
+
+                    // Optional Sweep Controls
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Sweep prefill:",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = colorScheme.onSurfaceVariant
+                        )
+                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            PREFILL_SIZES.forEach { size ->
+                                FilterChip(
+                                    selected = tuningConfig.benchmarkPrefillTokens == size,
+                                    onClick = { onPrefillTokensChange(size) },
+                                    label = { Text("${size}t") },
+                                    enabled = !tuneState.isRunning,
+                                    modifier = Modifier.testTag("gpu_prefill_$size")
+                                )
+                            }
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        if (tuneState.isRunning) {
+                            Button(
+                                onClick = onStopAutoTune,
+                                colors = ButtonDefaults.buttonColors(
+                                    containerColor = colorScheme.error,
+                                    contentColor = colorScheme.onError
+                                ),
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .testTag("gpu_autotune_stop")
+                            ) {
+                                Icon(Icons.Rounded.Stop, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text(stringResource(R.string.btn_stop))
+                            }
+                        } else {
+                            OutlinedButton(
+                                onClick = onStartAutoTune,
+                                enabled = modelReady,
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .height(48.dp)
+                                    .testTag("gpu_autotune_start")
+                            ) {
+                                Icon(Icons.Rounded.AutoFixHigh, contentDescription = null, modifier = Modifier.size(18.dp))
+                                Spacer(modifier = Modifier.width(6.dp))
+                                Text("Benchmark All (Optional)")
+                            }
+                        }
+
+                        OutlinedButton(
+                            onClick = onClearCache,
+                            enabled = !tuneState.isRunning && (diagnostics?.gpuCacheSizeMb ?: 0.0) > 0.05,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 10.dp),
+                            modifier = Modifier
+                                .height(48.dp)
+                                .testTag("gpu_clear_cache")
+                        ) {
+                            Icon(
+                                Icons.Rounded.CleaningServices,
+                                contentDescription = stringResource(R.string.btn_clear_cache),
+                                modifier = Modifier.size(18.dp)
+                            )
+                        }
+                    }
+
+                    if (tuneState.isRunning || tuneState.progressLabel.isNotBlank()) {
+                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                            if (tuneState.isRunning && tuneState.totalCount > 0) {
+                                LinearProgressIndicator(
+                                    progress = { tuneState.completedCount.toFloat() / tuneState.totalCount.toFloat() },
+                                    color = colorScheme.tertiary,
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+                            Text(
+                                text = tuneState.progressLabel,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colorScheme.onSurfaceVariant
+                            )
+                        }
                     }
                 }
             }
@@ -291,6 +326,7 @@ fun GpuLabCard(
 @Composable
 private fun GpuCandidateRow(
     candidate: GpuTuneCandidate,
+    isActive: Boolean,
     isBestPrefill: Boolean,
     isBestDecode: Boolean,
     onApply: () -> Unit
@@ -300,10 +336,10 @@ private fun GpuCandidateRow(
 
     Surface(
         shape = MaterialTheme.shapes.medium,
-        color = if (isWinner) {
-            colorScheme.tertiaryContainer.copy(alpha = 0.55f)
-        } else {
-            colorScheme.surfaceContainer
+        color = when {
+            isActive -> colorScheme.primaryContainer.copy(alpha = 0.5f)
+            isWinner -> colorScheme.tertiaryContainer.copy(alpha = 0.55f)
+            else -> colorScheme.surfaceContainer
         },
         modifier = Modifier.fillMaxWidth()
     ) {
@@ -316,7 +352,7 @@ private fun GpuCandidateRow(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column(modifier = Modifier.weight(1f)) {
+                Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(6.dp)
@@ -327,7 +363,13 @@ private fun GpuCandidateRow(
                             fontWeight = FontWeight.SemiBold,
                             color = colorScheme.onSurface
                         )
-                        if (isBestPrefill) {
+                        if (isActive) {
+                            StatusPill(
+                                text = "ACTIVE",
+                                containerColor = colorScheme.primary,
+                                contentColor = colorScheme.onPrimary
+                            )
+                        } else if (isBestPrefill) {
                             StatusPill(
                                 text = "BEST PREFILL",
                                 containerColor = colorScheme.tertiary,
@@ -356,22 +398,24 @@ private fun GpuCandidateRow(
                         strokeWidth = 2.dp,
                         color = colorScheme.tertiary
                     )
-                    GpuTuneStatus.DONE -> FilledTonalButton(
-                        onClick = onApply,
-                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
-                        modifier = Modifier.testTag("apply_gpu_${candidate.id}")
-                    ) {
-                        Text(stringResource(R.string.btn_apply))
-                    }
-                    else -> Text(
-                        text = candidate.status.name,
-                        style = MonoMetricSmall,
-                        color = if (candidate.status == GpuTuneStatus.ERROR) {
-                            colorScheme.error
-                        } else {
-                            colorScheme.onSurfaceVariant
+                    else -> if (isActive) {
+                        Icon(
+                            imageVector = Icons.Rounded.Check,
+                            contentDescription = "Active GPU profile",
+                            tint = colorScheme.primary,
+                            modifier = Modifier.padding(end = 12.dp)
+                        )
+                    } else {
+                        FilledTonalButton(
+                            onClick = onApply,
+                            contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                            modifier = Modifier
+                                .height(48.dp)
+                                .testTag("apply_gpu_${candidate.id}")
+                        ) {
+                            Text(stringResource(R.string.btn_apply))
                         }
-                    )
+                    }
                 }
             }
 
@@ -394,15 +438,6 @@ private fun GpuCandidateRow(
                         text = "${candidate.ttftMs ?: 0}ms",
                         style = MonoMetricSmall,
                         color = colorScheme.onSurfaceVariant
-                    )
-                }
-                if (!candidate.marksSummary.isNullOrBlank()) {
-                    Text(
-                        text = candidate.marksSummary,
-                        style = MonoMetricSmall,
-                        color = colorScheme.onSurfaceVariant,
-                        maxLines = 2,
-                        overflow = TextOverflow.Ellipsis
                     )
                 }
             } else if (candidate.errorMessage != null) {

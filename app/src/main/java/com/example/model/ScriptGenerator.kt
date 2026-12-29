@@ -20,7 +20,7 @@ object ScriptGenerator {
         val lenienceExpr = if (config.speculativeMode == SpeculativeMode.OFF) "null" else "${String.format("%.2f", config.speculativeLenience)}f"
 
         return buildString {
-            appendLine("// EdgeTune G4 — LiteRT-LM 0.21.0 engine flags (Poco X6 Pro 5G)")
+            appendLine("// Agnite RT — LiteRT-LM 0.21.0 engine flags (Poco X6 Pro 5G)")
             appendLine("@OptIn(ExperimentalApi::class)")
             appendLine("ExperimentalFlags.enableBenchmark = true")
             appendLine("ExperimentalFlags.enableYnnpack = ${config.enableYnnpack}")

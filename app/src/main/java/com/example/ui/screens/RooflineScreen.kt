@@ -17,6 +17,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.BookmarkAdd
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.Code
 import androidx.compose.material.icons.rounded.RocketLaunch
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -69,6 +70,7 @@ fun RooflineScreen(
     onApplyPreset: (TuningPreset) -> Unit,
     onSavePreset: (String) -> Unit,
     onApplyAndGoToArena: () -> Unit,
+    onOpenPlaybook: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val colorScheme = MaterialTheme.colorScheme
@@ -100,11 +102,27 @@ fun RooflineScreen(
                         color = colorScheme.onSurfaceVariant
                     )
                 }
-                StatusPill(
-                    text = stringResource(R.string.badge_estimated),
-                    containerColor = colorScheme.surfaceContainerHighest,
-                    contentColor = colorScheme.onSurfaceVariant
-                )
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedButton(
+                        onClick = onOpenPlaybook,
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        modifier = Modifier
+                            .height(48.dp)
+                            .testTag("open_playbook_button")
+                    ) {
+                        Icon(Icons.Rounded.Code, contentDescription = null)
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("Playbook")
+                    }
+                    StatusPill(
+                        text = stringResource(R.string.badge_estimated),
+                        containerColor = colorScheme.surfaceContainerHighest,
+                        contentColor = colorScheme.onSurfaceVariant
+                    )
+                }
             }
         }
 
@@ -293,7 +311,16 @@ fun RooflineScreen(
                         testTag = "slider_topk"
                     )
 
-                    // Real LiteRT-LM 0.21.0 ExperimentalFlags & ActivationDataType
+                    // Real LiteRT-LM 0.21.0 ThinkingConfig, ExperimentalFlags & ActivationDataType
+                    ToggleSettingRow(
+                        title = "Thinking Mode (Gemma 4)",
+                        subtitle = "Disabled by default for faster direct answers. Turn on to allow internal reasoning tokens.",
+                        checked = config.enableThinking,
+                        onCheckedChange = { checked ->
+                            onUpdateTuning { it.copy(enableThinking = checked) }
+                        },
+                        testTag = "switch_thinking_mode"
+                    )
                     ToggleSettingRow(
                         title = "YNNPACK Armv9 CPU Backend",
                         subtitle = "ExperimentalFlags.enableYnnpack — tuned microkernels for Cortex-A715",
@@ -321,15 +348,24 @@ fun RooflineScreen(
                         },
                         testTag = "switch_kv_filter"
                     )
+                    ToggleSettingRow(
+                        title = "Context Shift (${config.contextShiftDiscardPct}% chunk • n_keep)",
+                        subtitle = "Shifts out old turns past n_keep (card, memory, pins${if (config.contextShiftKeepGreeting) " & greeting" else ""}) and reuses warm KV between shifts",
+                        checked = config.smartContextTrim,
+                        onCheckedChange = { checked ->
+                            onUpdateTuning { it.copy(smartContextTrim = checked) }
+                        },
+                        testTag = "switch_roofline_smart_context"
+                    )
 
                     Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                         Text(
-                            "Activation Precision (ActivationDataType)",
+                            "GPU / CPU Activation Precision",
                             style = MaterialTheme.typography.titleSmall,
                             color = colorScheme.onSurface
                         )
                         Text(
-                            "INT8/INT16 shrink intermediate tensor bandwidth; FP16 is safest for quality",
+                            "Hybrid uses GPU ${config.gpuActivationType.label} + CPU ${config.cpuActivationType.label}. Tap below to override both.",
                             style = MaterialTheme.typography.bodySmall,
                             color = colorScheme.onSurfaceVariant
                         )
@@ -338,7 +374,14 @@ fun RooflineScreen(
                                 FilterChip(
                                     selected = config.activationType == act,
                                     onClick = {
-                                        onUpdateTuning { it.copy(activationType = act, presetName = "Custom") }
+                                        onUpdateTuning {
+                                            it.copy(
+                                                activationType = act,
+                                                gpuActivationType = act,
+                                                cpuActivationType = act,
+                                                presetName = "Custom"
+                                            )
+                                        }
                                     },
                                     label = { Text(act.label) },
                                     modifier = Modifier.testTag("activation_chip_${act.name.lowercase()}")

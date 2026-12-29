@@ -59,26 +59,34 @@ enum class SpeculativeMode(val label: String, val decodeMultiplier: Double) {
 }
 
 data class TuningConfig(
-    val presetName: String = "Balanced Hybrid",
+    val presetName: String = "Hybrid • IR FP16 + YNN 3T",
     val preferredBackend: BackendMode = BackendMode.HYBRID,
-    val cpuThreads: Int = 4,
+    val cpuThreads: Int = 3,
     val maxContextTokens: Int = 2048,
     val promptTokensModel: Int = 512,
     val enableDiskCache: Boolean = true,
     val enableSlidingWindowOpt: Boolean = true,
     val enableYnnpack: Boolean = true,
-    val gpuUseIrModel: Boolean = false,
-    val filterKvChannels: Boolean = false,
+    val gpuUseIrModel: Boolean = true,
+    val filterKvChannels: Boolean = true,
     val activationType: EngineActivationType = EngineActivationType.AUTO,
+    val gpuActivationType: EngineActivationType = EngineActivationType.FLOAT16,
+    val cpuActivationType: EngineActivationType = EngineActivationType.AUTO,
+    val smartContextTrim: Boolean = true,
+    val contextShiftKeepGreeting: Boolean = true,
+    val contextShiftDiscardPct: Int = 25,
     val speculativeMode: SpeculativeMode = SpeculativeMode.OFF,
     val speculativeLenience: Float = 0.0f,
     val boostWorkerPriority: Boolean = true,
+    val pinBigCoresOnly: Boolean = true,
+    val cpuAffinityMask: String = "0xf0",
     val useRawSessionPath: Boolean = false,
     val benchmarkPrefillTokens: Int = 512,
     val benchmarkDecodeTokens: Int = 128,
     val temperature: Float = 0.7f,
     val topK: Int = 16,
-    val topP: Float = 0.9f
+    val topP: Float = 0.9f,
+    val enableThinking: Boolean = false
 )
 
 data class BackendEstimate(
@@ -183,8 +191,17 @@ data class ChatMessage(
     val decodeTps: Double? = null,
     val prefillTps: Double? = null,
     val ttftMs: Long? = null,
-    val isError: Boolean = false
-)
+    val tokenCount: Int? = null,
+    val isError: Boolean = false,
+    val alternatives: List<String> = emptyList(),
+    val activeAlternativeIndex: Int = 0,
+    val alternativeMetrics: List<SwipeMetric> = emptyList()
+) {
+    val safeAlternatives: List<String>
+        get() = if (alternatives.isEmpty()) listOf(text) else alternatives
+    val safeActiveIndex: Int
+        get() = activeAlternativeIndex.coerceIn(0, (safeAlternatives.size - 1).coerceAtLeast(0))
+}
 
 data class ModelDiagnostics(
     val modelType: String = "LLM",
@@ -233,4 +250,81 @@ data class GpuAutoTuneState(
     val candidates: List<GpuTuneCandidate> = emptyList(),
     val bestPrefillId: String? = null,
     val bestDecodeId: String? = null
+)
+
+data class CpuTuneCandidate(
+    val id: String,
+    val label: String,
+    val detail: String,
+    val enableYnnpack: Boolean,
+    val cpuThreads: Int,
+    val activationType: EngineActivationType,
+    val speculativeMode: SpeculativeMode,
+    val filterKvChannels: Boolean,
+    val maxContextTokens: Int,
+    val affinityMask: String = "0xf0",
+    val useGreedySampler: Boolean = true,
+    val status: GpuTuneStatus = GpuTuneStatus.PENDING,
+    val prefillTps: Double? = null,
+    val decodeTps: Double? = null,
+    val ttftMs: Long? = null,
+    val initMs: Long? = null,
+    val bigCoreAvgMhz: Int? = null,
+    val affinityResult: String? = null,
+    val tempDeltaC: Float? = null,
+    val marksSummary: String? = null,
+    val errorMessage: String? = null
+)
+
+data class CpuAutoTuneState(
+    val isRunning: Boolean = false,
+    val progressLabel: String = "",
+    val completedCount: Int = 0,
+    val totalCount: Int = 0,
+    val prefillTokensUsed: Int = 256,
+    val decodeTokensUsed: Int = 128,
+    val cpuCacheSizeMb: Double = 0.0,
+    val lastAffinityStatus: String = "Not tested",
+    val candidates: List<CpuTuneCandidate> = emptyList(),
+    val bestDecodeId: String? = null,
+    val bestPrefillId: String? = null
+)
+
+enum class ServerBindMode(val label: String, val host: String) {
+    ALL_INTERFACES("Phone + Wi-Fi (0.0.0.0)", "0.0.0.0"),
+    LOOPBACK_ONLY("This Phone Only (127.0.0.1)", "127.0.0.1")
+}
+
+data class LocalServerConfig(
+    val port: Int = 8080,
+    val bindMode: ServerBindMode = ServerBindMode.ALL_INTERFACES,
+    val backendMode: BackendMode = BackendMode.CPU,
+    val spoofLlamaCpp: Boolean = true,
+    val spoofedModelId: String = "gemma-4-e2b-it-Q4_K_M.gguf",
+    val acceptAnyModelAlias: Boolean = true,
+    val apiKey: String = ""
+)
+
+data class ServerLogEntry(
+    val id: Long,
+    val timestampLabel: String,
+    val method: String,
+    val path: String,
+    val statusCode: Int,
+    val detail: String
+)
+
+data class LocalServerState(
+    val isRunning: Boolean = false,
+    val isStarting: Boolean = false,
+    val isEngineWarm: Boolean = false,
+    val activeRequests: Int = 0,
+    val totalRequests: Int = 0,
+    val activePort: Int = 8080,
+    val loopbackBaseUrl: String = "http://127.0.0.1:8080",
+    val lanBaseUrl: String? = null,
+    val lastError: String? = null,
+    val lastDecodeTps: Double? = null,
+    val lastPrefillTps: Double? = null,
+    val logs: List<ServerLogEntry> = emptyList()
 )

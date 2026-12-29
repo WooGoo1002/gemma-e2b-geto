@@ -46,6 +46,7 @@ import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
@@ -58,6 +59,8 @@ import androidx.compose.ui.unit.dp
 import com.example.R
 import com.example.model.BackendMode
 import com.example.model.BestRecords
+import com.example.model.CpuAutoTuneState
+import com.example.model.CpuTuneCandidate
 import com.example.model.GpuAutoTuneState
 import com.example.model.GpuTuneCandidate
 import com.example.model.HardwareSnapshot
@@ -67,6 +70,8 @@ import com.example.model.RaceSlotState
 import com.example.model.RecordBaselines
 import com.example.model.SlotRunPhase
 import com.example.model.TuningConfig
+import com.example.ui.components.AgniteLogoMark
+import com.example.ui.components.CpuLabCard
 import com.example.ui.components.GpuLabCard
 import com.example.ui.components.RecordTargetCard
 import com.example.ui.components.StatusPill
@@ -111,6 +116,20 @@ fun ArenaScreen(
     onStopGpuAutoTune: () -> Unit,
     onApplyGpuCandidate: (GpuTuneCandidate) -> Unit,
     onClearGpuCache: () -> Unit,
+    cpuAutoTuneState: CpuAutoTuneState,
+    onTogglePinBigCores: () -> Unit,
+    onToggleYnnpack: () -> Unit,
+    onApplyPocoPreset: () -> Unit,
+    onStartCpuAutoTune: () -> Unit,
+    onStopCpuAutoTune: () -> Unit,
+    onApplyCpuCandidate: (CpuTuneCandidate) -> Unit,
+    onClearCpuCache: () -> Unit,
+    gpuLabExpanded: Boolean = false,
+    onToggleGpuLabExpanded: () -> Unit = {},
+    cpuLabExpanded: Boolean = false,
+    onToggleCpuLabExpanded: () -> Unit = {},
+    onApplyHybridWinner: () -> Unit = {},
+    onToggleSmartContextTrim: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val colorScheme = MaterialTheme.colorScheme
@@ -123,7 +142,8 @@ fun ArenaScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .widthIn(max = 1100.dp)
-                .align(Alignment.TopCenter),
+                .align(Alignment.TopCenter)
+                .testTag("arena_list"),
             contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
@@ -134,12 +154,18 @@ fun ArenaScreen(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "EdgeTune G4",
-                            style = MaterialTheme.typography.headlineSmall,
-                            color = colorScheme.onSurface
-                        )
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        AgniteLogoMark(size = 36.dp)
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "Agnite RT",
+                                style = MaterialTheme.typography.headlineSmall,
+                                color = colorScheme.onSurface
+                            )
                         Text(
                             text = if (hardware.isPocoX6ProMatch) {
                                 "Poco X6 Pro • Dimensity 8300-Ultra"
@@ -151,6 +177,7 @@ fun ArenaScreen(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
+                        }
                     }
                     StatusPill(
                         text = "${String.format("%.1f", hardware.batteryTempC)}°C • ${hardware.thermalStatusLabel}",
@@ -233,7 +260,7 @@ fun ArenaScreen(
                                     modifier = Modifier.size(18.dp)
                                 )
                                 Text(
-                                    text = "${tuningConfig.cpuThreads}T • ${if (tuningConfig.enableYnnpack) "YNN" else "XNN"} • ${if (tuningConfig.gpuUseIrModel) "IR" else "Std"} • ${tuningConfig.activationType.label} • MTP:${tuningConfig.speculativeMode.label}",
+                                    text = "${if (tuningConfig.gpuUseIrModel) "IR" else "Std"} ${tuningConfig.gpuActivationType.label} • ${if (tuningConfig.enableYnnpack) "YNN" else "XNN"} ${tuningConfig.cpuThreads}T ${tuningConfig.cpuActivationType.label}${if (tuningConfig.filterKvChannels) " • KV" else ""}",
                                     style = MonoMetricSmall,
                                     color = colorScheme.onSurface,
                                     maxLines = 1,
@@ -383,6 +410,15 @@ fun ArenaScreen(
                 }
             }
 
+            // Combined Hybrid Split Optimizer (IR FP16 GPU prefill + YNN 3T CPU decode + Rolling Context)
+            item {
+                HybridProfileCard(
+                    tuningConfig = tuningConfig,
+                    onApplyHybridWinner = onApplyHybridWinner,
+                    onToggleSmartContextTrim = onToggleSmartContextTrim
+                )
+            }
+
             // Deep GPU Lab (OpenCL sweep + ModelInfo + Raw Session)
             item {
                 GpuLabCard(
@@ -390,6 +426,8 @@ fun ArenaScreen(
                     diagnostics = modelDiagnostics,
                     tuningConfig = tuningConfig,
                     tuneState = gpuAutoTuneState,
+                    expanded = gpuLabExpanded,
+                    onToggleExpanded = onToggleGpuLabExpanded,
                     onPrefillTokensChange = onPrefillTokensChange,
                     onToggleRawSession = onToggleRawSession,
                     onToggleBoostPriority = onToggleBoostPriority,
@@ -397,6 +435,25 @@ fun ArenaScreen(
                     onStopAutoTune = onStopGpuAutoTune,
                     onApplyCandidate = onApplyGpuCandidate,
                     onClearCache = onClearGpuCache
+                )
+            }
+
+            // Poco X6 Pro 5G CPU Lab (Dimensity 8300-Ultra, 20+ t/s target)
+            item {
+                CpuLabCard(
+                    modelReady = modelReady,
+                    hardware = hardware,
+                    tuningConfig = tuningConfig,
+                    cpuTuneState = cpuAutoTuneState,
+                    expanded = cpuLabExpanded,
+                    onToggleExpanded = onToggleCpuLabExpanded,
+                    onTogglePinBigCores = onTogglePinBigCores,
+                    onToggleYnnpack = onToggleYnnpack,
+                    onApplyPocoPreset = onApplyPocoPreset,
+                    onStartCpuAutoTune = onStartCpuAutoTune,
+                    onStopCpuAutoTune = onStopCpuAutoTune,
+                    onApplyCandidate = onApplyCpuCandidate,
+                    onClearCpuCache = onClearCpuCache
                 )
             }
 
@@ -454,6 +511,151 @@ fun ArenaScreen(
             }
 
             item { Spacer(modifier = Modifier.height(8.dp)) }
+        }
+    }
+}
+
+@Composable
+private fun HybridProfileCard(
+    tuningConfig: TuningConfig,
+    onApplyHybridWinner: () -> Unit,
+    onToggleSmartContextTrim: () -> Unit
+) {
+    val colorScheme = MaterialTheme.colorScheme
+    val isWinnerActive = tuningConfig.gpuUseIrModel &&
+        tuningConfig.gpuActivationType == com.example.model.EngineActivationType.FLOAT16 &&
+        tuningConfig.enableYnnpack &&
+        tuningConfig.cpuThreads == 3 &&
+        tuningConfig.cpuActivationType == com.example.model.EngineActivationType.AUTO &&
+        tuningConfig.filterKvChannels
+
+    Surface(
+        shape = MaterialTheme.shapes.large,
+        color = colorScheme.surfaceContainerHigh,
+        tonalElevation = 1.dp,
+        modifier = Modifier
+            .fillMaxWidth()
+            .testTag("hybrid_profile_card")
+    ) {
+        Column(
+            modifier = Modifier.padding(14.dp),
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.SwapHoriz,
+                        contentDescription = null,
+                        tint = colorScheme.primary,
+                        modifier = Modifier.size(20.dp)
+                    )
+                    Column {
+                        Text(
+                            text = "Hybrid Split Profile",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = colorScheme.onSurface
+                        )
+                        Text(
+                            text = "Decoupled GPU prefill + CPU decode flags",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+                StatusPill(
+                    text = if (isWinnerActive) "TUNED" else "CUSTOM",
+                    containerColor = if (isWinnerActive) colorScheme.primaryContainer else colorScheme.surfaceContainerHighest,
+                    contentColor = if (isWinnerActive) colorScheme.onPrimaryContainer else colorScheme.onSurfaceVariant
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Surface(
+                    shape = MaterialTheme.shapes.small,
+                    color = colorScheme.surfaceContainer,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
+                        Text(
+                            text = "GPU PREFILL",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colorScheme.tertiary
+                        )
+                        Text(
+                            text = "${if (tuningConfig.gpuUseIrModel) "IR" else "Std"} • ${tuningConfig.gpuActivationType.label}",
+                            style = MonoMetricSmall,
+                            color = colorScheme.onSurface
+                        )
+                    }
+                }
+                Surface(
+                    shape = MaterialTheme.shapes.small,
+                    color = colorScheme.surfaceContainer,
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp)) {
+                        Text(
+                            text = "CPU DECODE",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = colorScheme.secondary
+                        )
+                        Text(
+                            text = "${if (tuningConfig.enableYnnpack) "YNN" else "XNN"} • ${tuningConfig.cpuThreads}T • ${tuningConfig.cpuActivationType.label}",
+                            style = MonoMetricSmall,
+                            color = colorScheme.onSurface
+                        )
+                    }
+                }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Context Shift (${tuningConfig.contextShiftDiscardPct}% chunk)",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = colorScheme.onSurface
+                    )
+                    Text(
+                        text = "Locks card, memory, pins${if (tuningConfig.contextShiftKeepGreeting) " & greeting" else ""}; reuses warm KV between shifts",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colorScheme.onSurfaceVariant
+                    )
+                }
+                Switch(
+                    checked = tuningConfig.smartContextTrim,
+                    onCheckedChange = { onToggleSmartContextTrim() },
+                    modifier = Modifier.testTag("switch_smart_context_trim")
+                )
+            }
+
+            if (!isWinnerActive) {
+                FilledTonalButton(
+                    onClick = onApplyHybridWinner,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("apply_hybrid_winner_button")
+                ) {
+                    Icon(Icons.Rounded.Bolt, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(stringResource(R.string.btn_apply_hybrid_winners))
+                }
+            }
         }
     }
 }

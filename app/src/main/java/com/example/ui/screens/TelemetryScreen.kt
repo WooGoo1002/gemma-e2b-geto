@@ -18,11 +18,14 @@ import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Assessment
+import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.DeleteSweep
+import androidx.compose.material.icons.rounded.Hub
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Thermostat
+import androidx.compose.foundation.clickable
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
@@ -32,6 +35,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -68,6 +72,9 @@ fun TelemetryScreen(
     onRefreshTelemetry: () -> Unit,
     onDeleteRun: (Long) -> Unit,
     onClearAllRuns: () -> Unit,
+    isServerRunning: Boolean = false,
+    serverPort: Int = 8080,
+    onOpenServer: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val colorScheme = MaterialTheme.colorScheme
@@ -119,6 +126,69 @@ fun TelemetryScreen(
                         contentDescription = stringResource(R.string.cd_refresh_telemetry),
                         tint = colorScheme.primary
                     )
+                }
+            }
+        }
+
+        // Local API Host utility entry (moved out of main bottom nav)
+        item {
+            Surface(
+                shape = MaterialTheme.shapes.large,
+                color = if (isServerRunning) colorScheme.primaryContainer.copy(alpha = 0.55f) else colorScheme.surfaceContainerHigh,
+                tonalElevation = 1.dp,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .minimumInteractiveComponentSize()
+                    .clickable(onClick = onOpenServer)
+                    .testTag("open_server_utility_card")
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Hub,
+                            contentDescription = null,
+                            tint = if (isServerRunning) colorScheme.primary else colorScheme.onSurfaceVariant
+                        )
+                        Column {
+                            Text(
+                                text = "Local API Host",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = colorScheme.onSurface
+                            )
+                            Text(
+                                text = if (isServerRunning) "Running on port :$serverPort • Tap to manage" else "Optional OpenAI / llama.cpp endpoint server",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        StatusPill(
+                            text = if (isServerRunning) "LIVE :$serverPort" else "OFFLINE",
+                            containerColor = if (isServerRunning) colorScheme.primary else colorScheme.surfaceContainerHighest,
+                            contentColor = if (isServerRunning) colorScheme.onPrimary else colorScheme.onSurfaceVariant
+                        )
+                        Icon(
+                            imageVector = Icons.Rounded.ChevronRight,
+                            contentDescription = "Open Local API Host",
+                            tint = colorScheme.onSurfaceVariant
+                        )
+                    }
                 }
             }
         }

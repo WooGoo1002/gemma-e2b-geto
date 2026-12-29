@@ -1,6 +1,6 @@
 {
-  "name": "EdgeTune G4",
-  "description": "On-device Gemma 4 E2B LiteRT-LM runner, 3-way CPU/GPU/Hybrid benchmark arena, LPDDR5X roofline lab, and Poco X6 Pro 5G tuning toolkit.",
+  "name": "Agnite RT",
+  "description": "On-device Gemma 4 E2B LiteRT-LM runner, Character.AI/JanitorAI-style roleplay chat with swipes & history, 3-way CPU/GPU/Hybrid arena, and Poco X6 Pro 5G tuning toolkit.",
   "requestFramePermissions": [],
   "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
 }

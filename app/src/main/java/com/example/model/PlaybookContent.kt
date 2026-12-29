@@ -73,7 +73,7 @@ object PlaybookContent {
             impactBadge = "Future Ceiling",
             targetMetric = "Low Wattage",
             summary = "The Dimensity 8300-Ultra includes MediaTek's APU 780 transformer accelerator, which requires NeuroPilot-compiled model artifacts and vendor libraries.",
-            technicalDetail = "EdgeTune G4 probes /vendor/lib64 for Neuron/NeuroPilot delegate libraries directly on your phone. Standard uncompiled .litertlm bundles execute on CPU/GPU until compiled for APU 780."
+            technicalDetail = "Agnite RT probes /vendor/lib64 for Neuron/NeuroPilot delegate libraries directly on your phone. Standard uncompiled .litertlm bundles execute on CPU/GPU until compiled for APU 780."
         )
     )
 }
