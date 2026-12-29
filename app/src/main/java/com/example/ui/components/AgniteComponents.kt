@@ -104,6 +104,8 @@ fun TokenMonitorStrip(
     maxContextTokens: Int,
     ttftMs: Long? = null,
     shiftedTurnCount: Int = 0,
+    achievedBandwidthGbps: Double? = null,
+    didCloneCheckpoint: Boolean = false,
     testTag: String = "token_monitor_strip",
     modifier: Modifier = Modifier
 ) {
@@ -178,6 +180,25 @@ fun TokenMonitorStrip(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
+                    if (achievedBandwidthGbps != null && achievedBandwidthGbps > 0.0) {
+                        Text(
+                            text = "${String.format(Locale.US, "%.1f", achievedBandwidthGbps)} GB/s",
+                            style = MonoMetricSmall,
+                            color = colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            modifier = Modifier.testTag("${testTag}_bw_badge")
+                        )
+                    }
+                    if (didCloneCheckpoint) {
+                        Text(
+                            text = "KV Clone",
+                            style = MonoMetricSmall,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colorScheme.primary,
+                            maxLines = 1,
+                            modifier = Modifier.testTag("${testTag}_clone_badge")
+                        )
+                    }
                     if (shiftedTurnCount > 0) {
                         Text(
                             text = "Shift -$shiftedTurnCount",

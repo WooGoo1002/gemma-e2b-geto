@@ -66,7 +66,9 @@ class SettingsStore(context: Context) {
             temperature = prefs.getFloat(KEY_TEMPERATURE, defaults.temperature).coerceIn(0f, 2f),
             topK = prefs.getInt(KEY_TOP_K, defaults.topK).coerceIn(1, 128),
             topP = prefs.getFloat(KEY_TOP_P, defaults.topP).coerceIn(0.1f, 1f),
-            enableThinking = prefs.getBoolean(KEY_ENABLE_THINKING, defaults.enableThinking)
+            enableThinking = prefs.getBoolean(KEY_ENABLE_THINKING, defaults.enableThinking),
+            enableKvCloneCheckpoint = prefs.getBoolean(KEY_ENABLE_KV_CLONE, defaults.enableKvCloneCheckpoint),
+            enableL3TopKGuard = prefs.getBoolean(KEY_ENABLE_L3_TOPK_GUARD, defaults.enableL3TopKGuard)
         )
     }
 
@@ -100,6 +102,8 @@ class SettingsStore(context: Context) {
             .putInt(KEY_TOP_K, cfg.topK)
             .putFloat(KEY_TOP_P, cfg.topP)
             .putBoolean(KEY_ENABLE_THINKING, cfg.enableThinking)
+            .putBoolean(KEY_ENABLE_KV_CLONE, cfg.enableKvCloneCheckpoint)
+            .putBoolean(KEY_ENABLE_L3_TOPK_GUARD, cfg.enableL3TopKGuard)
             .apply()
     }
 
@@ -208,6 +212,8 @@ class SettingsStore(context: Context) {
         private const val KEY_TOP_K = "tuning_top_k"
         private const val KEY_TOP_P = "tuning_top_p"
         private const val KEY_ENABLE_THINKING = "tuning_enable_thinking"
+        private const val KEY_ENABLE_KV_CLONE = "tuning_enable_kv_clone"
+        private const val KEY_ENABLE_L3_TOPK_GUARD = "tuning_enable_l3_topk_guard"
 
         private const val KEY_SERVER_PORT = "server_port"
         private const val KEY_SERVER_BIND_MODE = "server_bind_mode"

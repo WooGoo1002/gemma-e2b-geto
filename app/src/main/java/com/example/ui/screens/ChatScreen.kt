@@ -414,10 +414,12 @@ fun ChatScreen(
                     liveDecodeTps = liveTokenStats.liveDecodeTps,
                     lastDecodeTps = liveTokenStats.lastDecodeTps,
                     lastGeneratedTokens = liveTokenStats.lastGeneratedTokens,
-                    contextTokensUsed = contextTokensUsed,
+                    contextTokensUsed = liveTokenStats.nativeContextTokens ?: contextTokensUsed,
                     maxContextTokens = tuningConfig.maxContextTokens,
                     ttftMs = liveTokenStats.lastTtftMs,
                     shiftedTurnCount = liveTokenStats.shiftedTurnCount,
+                    achievedBandwidthGbps = liveTokenStats.achievedBandwidthGbps,
+                    didCloneCheckpoint = liveTokenStats.didCloneCheckpoint,
                     testTag = "chat_token_monitor"
                 )
 

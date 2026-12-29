@@ -511,10 +511,12 @@ fun CharacterChatScreen(
                     liveDecodeTps = liveTokenStats.liveDecodeTps,
                     lastDecodeTps = liveTokenStats.lastDecodeTps,
                     lastGeneratedTokens = liveTokenStats.lastGeneratedTokens,
-                    contextTokensUsed = estimatedContextTokens,
+                    contextTokensUsed = liveTokenStats.nativeContextTokens ?: estimatedContextTokens,
                     maxContextTokens = tuningConfig.maxContextTokens,
                     ttftMs = liveTokenStats.lastTtftMs,
                     shiftedTurnCount = liveTokenStats.shiftedTurnCount,
+                    achievedBandwidthGbps = liveTokenStats.achievedBandwidthGbps,
+                    didCloneCheckpoint = liveTokenStats.didCloneCheckpoint,
                     testTag = "character_token_monitor",
                     modifier = Modifier.padding(horizontal = 4.dp)
                 )

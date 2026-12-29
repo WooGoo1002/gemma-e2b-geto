@@ -505,8 +505,20 @@ object CharacterCardCodec {
             parts.add("[Style Note]\n${replaceMacros(card.postHistoryInstructions.trim(), card.name, safeUser)}")
         }
 
-        return parts.joinToString("\n\n")
+        return compactSystemPrompt(parts.joinToString("\n\n"))
     }
+
+    /**
+     * Losslessly strips trailing spaces, collapses excessive blank lines (3+ -> 2), and normalizes
+     * CRLF inside static character prompts so fewer wasted tokens consume the hot KV prefix.
+     */
+    fun compactSystemPrompt(raw: String): String =
+        raw.replace("\r\n", "\n")
+            .replace("\r", "\n")
+            .lines()
+            .joinToString("\n") { it.trimEnd() }
+            .replace(Regex("\n{3,}"), "\n\n")
+            .trim()
 
     fun formatSafeFileName(name: String, extension: String): String {
         val slug = name.trim()

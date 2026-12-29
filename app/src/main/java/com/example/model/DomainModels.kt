@@ -86,7 +86,9 @@ data class TuningConfig(
     val temperature: Float = 0.7f,
     val topK: Int = 16,
     val topP: Float = 0.9f,
-    val enableThinking: Boolean = false
+    val enableThinking: Boolean = false,
+    val enableKvCloneCheckpoint: Boolean = true,
+    val enableL3TopKGuard: Boolean = true
 )
 
 data class BackendEstimate(
@@ -138,7 +140,8 @@ data class HardwareSnapshot(
     val hasNeuroPilotNpu: Boolean = false,
     val npuLabel: String = "Not detected",
     val isPocoX6ProMatch: Boolean = false,
-    val sampledAtMs: Long = 0L
+    val sampledAtMs: Long = 0L,
+    val processMemory: ProcessMemoryStats = ProcessMemoryStats()
 )
 
 sealed interface ModelImportState {

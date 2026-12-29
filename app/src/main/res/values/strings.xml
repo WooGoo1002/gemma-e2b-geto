@@ -85,5 +85,7 @@
     <string name="cpu_cache_cleared_snackbar">CPU weight cache cleared</string>
     <string name="hybrid_applied_snackbar">IR FP16 + YNN 3T hybrid profile applied</string>
     <string name="btn_apply_hybrid_winners">Apply IR FP16 + YNN 3T</string>
+    <string name="bw_max_applied_snackbar">Bandwidth Max profile applied</string>
+    <string name="btn_apply_bw_max">Apply Bandwidth Max</string>
     <string name="error_generic_model">Failed to load or run the model file.</string>
 </resources>

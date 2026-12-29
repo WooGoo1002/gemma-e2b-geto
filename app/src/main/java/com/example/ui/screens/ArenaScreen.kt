@@ -71,6 +71,7 @@ import com.example.model.RecordBaselines
 import com.example.model.SlotRunPhase
 import com.example.model.TuningConfig
 import com.example.ui.components.AgniteLogoMark
+import com.example.ui.components.BandwidthWallCard
 import com.example.ui.components.CpuLabCard
 import com.example.ui.components.GpuLabCard
 import com.example.ui.components.RecordTargetCard
@@ -130,6 +131,12 @@ fun ArenaScreen(
     onToggleCpuLabExpanded: () -> Unit = {},
     onApplyHybridWinner: () -> Unit = {},
     onToggleSmartContextTrim: () -> Unit = {},
+    lastMeasuredChatDecodeTps: Double? = null,
+    lastMeasuredContextTokens: Int = 0,
+    lastMajorFaultDelta: Long = 0L,
+    onToggleKvClone: () -> Unit = {},
+    onToggleL3TopKGuard: () -> Unit = {},
+    onApplyBandwidthMax: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val colorScheme = MaterialTheme.colorScheme
@@ -416,6 +423,25 @@ fun ArenaScreen(
                     tuningConfig = tuningConfig,
                     onApplyHybridWinner = onApplyHybridWinner,
                     onToggleSmartContextTrim = onToggleSmartContextTrim
+                )
+            }
+
+            // LPDDR5X RAM Bandwidth Wall Profiler & Deep Controls
+            item {
+                val bestTps = lastMeasuredChatDecodeTps
+                    ?: bestRecords.bestHybridDecode
+                    ?: bestRecords.bestCpuDecode
+                    ?: bestRecords.bestGpuDecode
+                BandwidthWallCard(
+                    tuningConfig = tuningConfig,
+                    hardware = hardware,
+                    measuredDecodeTps = bestTps,
+                    contextTokensUsed = lastMeasuredContextTokens.takeIf { it > 0 } ?: tuningConfig.promptTokensModel,
+                    hasSpeculativeSupport = modelDiagnostics?.hasSpeculativeSupport ?: false,
+                    majorFaultDelta = lastMajorFaultDelta,
+                    onToggleKvClone = onToggleKvClone,
+                    onToggleL3TopKGuard = onToggleL3TopKGuard,
+                    onApplyBandwidthMax = onApplyBandwidthMax
                 )
             }
 

@@ -74,6 +74,33 @@ object PlaybookContent {
             targetMetric = "Low Wattage",
             summary = "The Dimensity 8300-Ultra includes MediaTek's APU 780 transformer accelerator, which requires NeuroPilot-compiled model artifacts and vendor libraries.",
             technicalDetail = "Agnite RT probes /vendor/lib64 for Neuron/NeuroPilot delegate libraries directly on your phone. Standard uncompiled .litertlm bundles execute on CPU/GPU until compiled for APU 780."
+        ),
+        PlaybookItem(
+            id = "kv_clone_checkpoints",
+            title = "Zero-Re-Prefill KV Clone Checkpoints & Swap Guard",
+            category = "DRAM Bandwidth",
+            impactBadge = "0× Swipe Prefill",
+            targetMetric = "Faster Swipes",
+            summary = "Swiping or regenerating in long roleplay normally re-prefills the entire card + history across LPDDR5X. Agnite RT saves one Conversation.clone() snapshot before the last user turn so retries jump straight to decode.",
+            technicalDetail = "Guarded by /proc/self/status VmSwap and /proc/self/stat majflt counters: if Android begins paging or swapping mmap weight pages, the extra KV snapshot is immediately released to prevent zRAM decompression stalls."
+        ),
+        PlaybookItem(
+            id = "prompt_lookup_vs_mtp",
+            title = "Prompt Lookup Drafting vs. Native MTP",
+            category = "Research Watch",
+            impactBadge = "2–4× Tok/Read",
+            targetMetric = "Future Runtime",
+            summary = "Zero-RAM N-gram / Prompt Lookup drafting (used in mllm and sd.npu) scans chat history for recurring names/phrases and verifies 2–4 tokens per weight sweep. Gemma 4 MTP uses a small embedded drafter head for the same DRAM amortization.",
+            technicalDetail = "LiteRT-LM 0.21.0 exposes native SpeculativeDecodingConfig (MTP heads) but does not expose a Kotlin/JNI hook for injecting custom N-gram draft token arrays into the C++ verifier loop (Session.runTextScoring returns log-probs without argmax replacement tokens)."
+        ),
+        PlaybookItem(
+            id = "heterollm_pipelining",
+            title = "Dual-Graph Pipelining (HeteroLLM / mllm)",
+            category = "Research Watch",
+            impactBadge = "Lower Sync Stall",
+            targetMetric = "Custom C++ Only",
+            summary = "HeteroLLM and mllm partition models into block-level graphs to overlap GPU/NPU prefill and CPU decode asynchronously, avoiding full-engine handoff stalls.",
+            technicalDetail = "In LiteRT-LM 0.21.0, each Engine pins one text backend and ExperimentalFlags are process-global statics, preventing safe concurrent multi-backend graph execution. Within LiteRT-LM, keeping one warm CPU YNN 3T engine + KV Clone + Context Shift gives the fastest real back-to-back chat latency."
         )
     )
 }

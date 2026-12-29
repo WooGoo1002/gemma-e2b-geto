@@ -19,6 +19,7 @@ import com.example.engine.InferenceResult
 import com.example.engine.canShareWarmEngine
 import com.example.model.AlternativeSwipeCodec
 import com.example.model.BackendMode
+import com.example.model.BandwidthMetrics
 import com.example.model.BestRecords
 import com.example.model.CharacterCardCodec
 import com.example.model.ChatMessage
@@ -81,7 +82,12 @@ data class LiveTokenStats(
     val promptTokens: Int = 0,
     val shiftedTurnCount: Int = 0,
     val keptPrefixTokens: Int = 0,
-    val didReuseShiftAnchor: Boolean = false
+    val didReuseShiftAnchor: Boolean = false,
+    val didCloneCheckpoint: Boolean = false,
+    val achievedBandwidthGbps: Double? = null,
+    val nativeContextTokens: Int? = null,
+    val majorFaultDelta: Long = 0L,
+    val swapMb: Long = 0L
 )
 
 @OptIn(ExperimentalCoroutinesApi::class)
@@ -662,6 +668,11 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
         updateTuning { current -> HybridOptimizer.applyHybridWinnerPreset(current) }
     }
 
+    fun applyBandwidthMaxPreset() {
+        val hasSpec = _modelDiagnostics.value?.hasSpeculativeSupport ?: false
+        updateTuning { current -> HybridOptimizer.applyBandwidthMaxPreset(current, hasSpec) }
+    }
+
     fun stopGpuAutoTune() {
         activeGpuTuneJob?.cancel()
         activeGpuTuneJob = null
@@ -1177,15 +1188,31 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
                     initialHistory = priorHistory
                 ) { update ->
                     _chatLoadingEngine.value = update.isLoadingEngine
+                    val nextCtxTokens = update.nativeContextTokens ?: update.promptTokens.coerceAtLeast(_chatLiveStats.value.promptTokens)
+                    val nextDecodeTps = update.decodeTps ?: _chatLiveStats.value.lastDecodeTps
+                    val bwGbps = nextDecodeTps?.takeIf { it > 0.0 }?.let { tps ->
+                        BandwidthMetrics.analyze(
+                            decodeTps = tps,
+                            contextTokensUsed = nextCtxTokens,
+                            config = config,
+                            majorFaultDelta = update.majorFaultDelta,
+                            swapMb = update.swapMb
+                        ).achievedGbps
+                    }
                     _chatLiveStats.value = LiveTokenStats(
                         liveDecodeTps = if (!update.done) update.decodeTps else null,
-                        lastDecodeTps = update.decodeTps ?: _chatLiveStats.value.lastDecodeTps,
+                        lastDecodeTps = nextDecodeTps,
                         lastGeneratedTokens = update.generatedTokens.coerceAtLeast(if (update.textSoFar.isEmpty()) 0 else AlternativeSwipeCodec.estimateTokens(update.textSoFar)),
                         lastTtftMs = update.ttftMs ?: _chatLiveStats.value.lastTtftMs,
-                        promptTokens = update.promptTokens.coerceAtLeast(_chatLiveStats.value.promptTokens),
+                        promptTokens = nextCtxTokens,
                         shiftedTurnCount = update.shiftedTurnCount,
                         keptPrefixTokens = update.keptPrefixTokens,
-                        didReuseShiftAnchor = update.didReuseShiftAnchor
+                        didReuseShiftAnchor = update.didReuseShiftAnchor,
+                        didCloneCheckpoint = update.didCloneCheckpoint,
+                        achievedBandwidthGbps = bwGbps,
+                        nativeContextTokens = update.nativeContextTokens ?: _chatLiveStats.value.nativeContextTokens,
+                        majorFaultDelta = if (update.done) update.majorFaultDelta else _chatLiveStats.value.majorFaultDelta,
+                        swapMb = if (update.done) update.swapMb else _chatLiveStats.value.swapMb
                     )
                     _chatMessages.update { list ->
                         list.map { msg ->
@@ -2069,15 +2096,31 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
                 val estTokens = update.generatedTokens.takeIf { it > 0 }
                     ?: AlternativeSwipeCodec.estimateTokens(latestText).takeIf { it > 0 }
                 latestTokCount = estTokens ?: latestTokCount
+                val nextCharCtxTokens = update.nativeContextTokens ?: update.promptTokens.coerceAtLeast(_characterLiveStats.value.promptTokens)
+                val nextCharDecodeTps = latestDecode ?: _characterLiveStats.value.lastDecodeTps
+                val charBwGbps = nextCharDecodeTps?.takeIf { it > 0.0 }?.let { tps ->
+                    BandwidthMetrics.analyze(
+                        decodeTps = tps,
+                        contextTokensUsed = nextCharCtxTokens,
+                        config = config,
+                        majorFaultDelta = update.majorFaultDelta,
+                        swapMb = update.swapMb
+                    ).achievedGbps
+                }
                 _characterLiveStats.value = LiveTokenStats(
                     liveDecodeTps = if (!update.done) update.decodeTps else null,
-                    lastDecodeTps = latestDecode ?: _characterLiveStats.value.lastDecodeTps,
+                    lastDecodeTps = nextCharDecodeTps,
                     lastGeneratedTokens = latestTokCount ?: 0,
                     lastTtftMs = latestTtft ?: _characterLiveStats.value.lastTtftMs,
-                    promptTokens = update.promptTokens.coerceAtLeast(_characterLiveStats.value.promptTokens),
+                    promptTokens = nextCharCtxTokens,
                     shiftedTurnCount = update.shiftedTurnCount,
                     keptPrefixTokens = update.keptPrefixTokens,
-                    didReuseShiftAnchor = update.didReuseShiftAnchor
+                    didReuseShiftAnchor = update.didReuseShiftAnchor,
+                    didCloneCheckpoint = update.didCloneCheckpoint,
+                    achievedBandwidthGbps = charBwGbps,
+                    nativeContextTokens = update.nativeContextTokens ?: _characterLiveStats.value.nativeContextTokens,
+                    majorFaultDelta = if (update.done) update.majorFaultDelta else _characterLiveStats.value.majorFaultDelta,
+                    swapMb = if (update.done) update.swapMb else _characterLiveStats.value.swapMb
                 )
                 val nowNs = System.nanoTime()
                 val shouldFlush = update.done || (nowNs - lastPersistNs) >= 100_000_000L

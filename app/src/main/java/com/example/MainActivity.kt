@@ -524,6 +524,19 @@ private fun EdgeTuneRoot(
                                         },
                                         onToggleSmartContextTrim = {
                                             vm.updateTuning { it.copy(smartContextTrim = !it.smartContextTrim) }
+                                        },
+                                        lastMeasuredChatDecodeTps = chatLiveStats.lastDecodeTps ?: characterLiveStats.lastDecodeTps,
+                                        lastMeasuredContextTokens = maxOf(chatLiveStats.promptTokens, characterLiveStats.promptTokens),
+                                        lastMajorFaultDelta = maxOf(chatLiveStats.majorFaultDelta, characterLiveStats.majorFaultDelta),
+                                        onToggleKvClone = {
+                                            vm.updateTuning { it.copy(enableKvCloneCheckpoint = !it.enableKvCloneCheckpoint) }
+                                        },
+                                        onToggleL3TopKGuard = {
+                                            vm.updateTuning { it.copy(enableL3TopKGuard = !it.enableL3TopKGuard) }
+                                        },
+                                        onApplyBandwidthMax = {
+                                            vm.applyBandwidthMaxPreset()
+                                            showTopToast(context.getString(R.string.bw_max_applied_snackbar))
                                         }
                                     )
 

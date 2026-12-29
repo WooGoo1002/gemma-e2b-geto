@@ -10,6 +10,7 @@ import android.os.Build
 import android.os.PowerManager
 import com.example.model.CoreClockInfo
 import com.example.model.HardwareSnapshot
+import com.example.model.ProcessMemoryStats
 import java.io.File
 
 /**
@@ -122,9 +123,53 @@ object HardwareTelemetryProbe {
             hasNeuroPilotNpu = npuLib != null,
             npuLabel = if (npuLib != null) "NeuroPilot lib found" else "No delegate detected",
             isPocoX6ProMatch = isPocoX6Pro,
-            sampledAtMs = System.currentTimeMillis()
+            sampledAtMs = System.currentTimeMillis(),
+            processMemory = captureProcessMemory()
         )
     }
+
+    /**
+     * Reads real kernel process memory & page-fault counters from /proc/self/status and /proc/self/stat.
+     * Detects zRAM swap pressure (VmSwap) and mmap weight eviction stalls (majflt).
+     */
+    fun captureProcessMemory(): ProcessMemoryStats {
+        var rssKb = 0L
+        var swapKb = 0L
+        runCatching {
+            File("/proc/self/status").useLines { lines ->
+                for (line in lines) {
+                    when {
+                        line.startsWith("VmRSS:") -> rssKb = parseProcKb(line)
+                        line.startsWith("VmSwap:") -> swapKb = parseProcKb(line)
+                    }
+                }
+            }
+        }
+        var minflt = 0L
+        var majflt = 0L
+        runCatching {
+            val raw = File("/proc/self/stat").readText()
+            // Comm field is enclosed in '(' ... ')'; skip past the last ')' safely.
+            val closeIdx = raw.lastIndexOf(')')
+            if (closeIdx > 0 && closeIdx + 2 < raw.length) {
+                val fields = raw.substring(closeIdx + 2).trim().split(Regex("\\s+"))
+                // After ')': index 0=state, 7=minflt (field 10), 9=majflt (field 12)
+                if (fields.size > 9) {
+                    minflt = fields[7].toLongOrNull() ?: 0L
+                    majflt = fields[9].toLongOrNull() ?: 0L
+                }
+            }
+        }
+        return ProcessMemoryStats(
+            rssMb = rssKb / 1024L,
+            swapMb = swapKb / 1024L,
+            minorFaults = minflt,
+            majorFaults = majflt
+        )
+    }
+
+    private fun parseProcKb(line: String): Long =
+        line.substringAfter(":").trim().substringBefore(" ").toLongOrNull() ?: 0L
 
     private fun readIntFromFile(path: String): Int? = runCatching {
         File(path).takeIf { it.canRead() }?.readText()?.trim()?.toIntOrNull()

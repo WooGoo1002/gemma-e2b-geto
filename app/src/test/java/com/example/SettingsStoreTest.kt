@@ -55,7 +55,9 @@ class SettingsStoreTest {
             temperature = 1.15f,
             topK = 32,
             topP = 0.85f,
-            enableThinking = true
+            enableThinking = true,
+            enableKvCloneCheckpoint = false,
+            enableL3TopKGuard = false
         )
         writer.saveTuningConfig(customTuning)
 

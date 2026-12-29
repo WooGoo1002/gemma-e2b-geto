@@ -6,6 +6,7 @@ import android.os.Process
 import android.os.StatFs
 import android.provider.OpenableColumns
 import com.example.model.BackendMode
+import com.example.model.BandwidthMetrics
 import com.example.model.CpuTuneCandidate
 import com.example.model.EngineActivationType
 import com.example.model.GpuTuneCandidate
@@ -229,6 +230,7 @@ class LiteRtLmRunner(private val context: Context) {
         val filterKvChannels: Boolean,
         val activationType: EngineActivationType,
         val speculativeMode: SpeculativeMode,
+        val speculativeLenience: Float,
         val pinBigCoresOnly: Boolean,
         val cpuAffinityMask: String
     )
@@ -243,10 +245,20 @@ class LiteRtLmRunner(private val context: Context) {
     private var chatSamplerSignature: String? = null
     private var chatMaxOutSignature: Int? = null
     private val chatTranscript = mutableListOf<Pair<String, String>>()
+
+    // Single bounded Conversation.clone() snapshot taken right before the latest user prompt
+    // so Swipe / Regenerate skips full history re-prefill across LPDDR5X.
+    private var chatPreTurnCheckpoint: Conversation? = null
+    private var chatCheckpointOwnerKey: String? = null
+    private var chatCheckpointSystemPrompt: String? = null
+    private var chatCheckpointSamplerSignature: String? = null
+    private var chatCheckpointTranscript: List<Pair<String, String>> = emptyList()
+
     @Volatile
     private var cachedHasNeuroPilotNpu: Boolean? = null
 
     fun isEngineWarm(): Boolean = chatEngine != null
+    fun hasKvCloneCheckpoint(): Boolean = chatPreTurnCheckpoint != null
 
     private fun hasNeuroPilotNpuCached(): Boolean {
         return cachedHasNeuroPilotNpu ?: HardwareTelemetryProbe.capture(context).hasNeuroPilotNpu.also {
@@ -292,7 +304,11 @@ class LiteRtLmRunner(private val context: Context) {
         val shiftedTurnCount: Int = 0,
         val keptPrefixTokens: Int = 0,
         val didShiftNow: Boolean = false,
-        val didReuseShiftAnchor: Boolean = false
+        val didReuseShiftAnchor: Boolean = false,
+        val didCloneCheckpoint: Boolean = false,
+        val nativeContextTokens: Int? = null,
+        val majorFaultDelta: Long = 0L,
+        val swapMb: Long = 0L
     )
 
     suspend fun closeChatSession() = withContext(Dispatchers.IO) {
@@ -379,11 +395,13 @@ class LiteRtLmRunner(private val context: Context) {
         filterKvChannels = config.filterKvChannels,
         activationType = config.activationType,
         speculativeMode = config.speculativeMode,
+        speculativeLenience = if (config.speculativeMode == SpeculativeMode.OFF) 0f else config.speculativeLenience,
         pinBigCoresOnly = config.pinBigCoresOnly,
         cpuAffinityMask = config.cpuAffinityMask
     )
 
     private fun closeChatSessionUnsafe() {
+        clearCheckpointUnsafe()
         runCatching { chatConversation?.close() }
         runCatching { chatEngine?.close() }
         chatConversation = null
@@ -397,7 +415,10 @@ class LiteRtLmRunner(private val context: Context) {
         CpuAffinityHelper.restoreAllCores()
     }
 
-    private fun closeConversationOnlyUnsafe() {
+    private fun closeConversationOnlyUnsafe(keepCheckpoint: Boolean = false) {
+        if (!keepCheckpoint) {
+            clearCheckpointUnsafe()
+        }
         runCatching { chatConversation?.close() }
         chatConversation = null
         chatOwnerKey = null
@@ -405,6 +426,44 @@ class LiteRtLmRunner(private val context: Context) {
         chatSamplerSignature = null
         chatMaxOutSignature = null
         chatTranscript.clear()
+    }
+
+    private fun clearCheckpointUnsafe() {
+        runCatching { chatPreTurnCheckpoint?.close() }
+        chatPreTurnCheckpoint = null
+        chatCheckpointOwnerKey = null
+        chatCheckpointSystemPrompt = null
+        chatCheckpointSamplerSignature = null
+        chatCheckpointTranscript = emptyList()
+    }
+
+    @OptIn(ExperimentalApi::class)
+    private fun savePreTurnCheckpointUnsafe(
+        source: Conversation,
+        ownerKey: String,
+        systemInstruction: String,
+        samplerSig: String,
+        transcript: List<Pair<String, String>>,
+        enabled: Boolean
+    ) {
+        if (!enabled) {
+            clearCheckpointUnsafe()
+            return
+        }
+        val snap = HardwareTelemetryProbe.capture(context)
+        if (!BandwidthMetrics.canKeepKvCloneCheckpoint(snap.availableRamMb, snap.isLowMemory) ||
+            snap.processMemory.swapMb >= 64L
+        ) {
+            clearCheckpointUnsafe()
+            return
+        }
+        clearCheckpointUnsafe()
+        val cloned = runCatching { source.clone() }.getOrNull() ?: return
+        chatPreTurnCheckpoint = cloned
+        chatCheckpointOwnerKey = ownerKey
+        chatCheckpointSystemPrompt = systemInstruction
+        chatCheckpointSamplerSignature = samplerSig
+        chatCheckpointTranscript = transcript.toList()
     }
 
     @OptIn(ExperimentalApi::class)
@@ -424,7 +483,7 @@ class LiteRtLmRunner(private val context: Context) {
         engineMutex.withLock {
             val effTemp = (temperatureOverride ?: config.temperature).coerceIn(0f, 2f)
             val effTopP = (topPOverride ?: config.topP).coerceIn(0.1f, 1f)
-            val effTopK = (topKOverride ?: config.topK).coerceIn(1, 128)
+            val effTopK = HybridOptimizer.resolveEffectiveTopK(topKOverride ?: config.topK, config)
             val effectiveConfig = config.copy(
                 temperature = effTemp,
                 topP = effTopP,
@@ -511,7 +570,31 @@ class LiteRtLmRunner(private val context: Context) {
                 chatMaxOutSignature == null &&
                 chatTranscript == effectiveHistory
 
-            if (!canReuseWarmKv) {
+            val canCloneFromCheckpoint = !canReuseWarmKv &&
+                resolvedConfig.enableKvCloneCheckpoint &&
+                chatPreTurnCheckpoint != null &&
+                chatCheckpointOwnerKey == ownerKey &&
+                chatCheckpointSystemPrompt == systemInstruction &&
+                chatCheckpointSamplerSignature == samplerSig &&
+                chatCheckpointTranscript == effectiveHistory
+
+            var didCloneCheckpoint = false
+            if (canCloneFromCheckpoint) {
+                val cp = chatPreTurnCheckpoint
+                val restored = cp?.let { runCatching { it.clone() }.getOrNull() }
+                if (restored != null) {
+                    closeConversationOnlyUnsafe(keepCheckpoint = true)
+                    chatConversation = restored
+                    chatOwnerKey = ownerKey
+                    chatSystemPrompt = systemInstruction
+                    chatSamplerSignature = samplerSig
+                    chatMaxOutSignature = null
+                    chatTranscript.addAll(effectiveHistory)
+                    didCloneCheckpoint = true
+                }
+            }
+
+            if (!canReuseWarmKv && !didCloneCheckpoint) {
                 closeConversationOnlyUnsafe()
                 val engine = chatEngine ?: throw IllegalStateException("Chat engine missing.")
                 val specCfg = mapSpeculativeConfig(resolvedConfig)
@@ -540,6 +623,20 @@ class LiteRtLmRunner(private val context: Context) {
             }
 
             val conv = chatConversation ?: throw IllegalStateException("Chat conversation failed to initialize.")
+            // Save/refresh a single pre-turn KV clone right before sending the user prompt
+            // (skip re-cloning if we just cloned straight from the matching checkpoint).
+            if (!didCloneCheckpoint) {
+                savePreTurnCheckpointUnsafe(
+                    source = conv,
+                    ownerKey = ownerKey,
+                    systemInstruction = systemInstruction,
+                    samplerSig = samplerSig,
+                    transcript = effectiveHistory,
+                    enabled = resolvedConfig.enableKvCloneCheckpoint
+                )
+            }
+
+            val memBefore = HardwareTelemetryProbe.captureProcessMemory()
             val builder = StringBuilder()
             val sendStartNs = System.nanoTime()
             val totalPromptToks = trimmedCtx.estimatedPromptTokens
@@ -576,15 +673,17 @@ class LiteRtLmRunner(private val context: Context) {
                                     shiftedTurnCount = trimmedCtx.trimmedTurnCount,
                                     keptPrefixTokens = trimmedCtx.keptPrefixTokens,
                                     didShiftNow = trimmedCtx.didShiftNow,
-                                    didReuseShiftAnchor = trimmedCtx.didReuseAnchor
+                                    didReuseShiftAnchor = trimmedCtx.didReuseAnchor,
+                                    didCloneCheckpoint = didCloneCheckpoint
                                 )
                             )
                         }
                     }
                 }
             } catch (e: Throwable) {
-                // Reset native KV conversation so a cancelled/failed turn never corrupts future messages.
-                closeConversationOnlyUnsafe()
+                // Reset active KV conversation so a cancelled/failed turn never corrupts future messages.
+                // Keep the pre-turn checkpoint intact so the user can retry instantly without re-prefill.
+                closeConversationOnlyUnsafe(keepCheckpoint = true)
                 throw e
             }
 
@@ -595,32 +694,50 @@ class LiteRtLmRunner(private val context: Context) {
             chatTranscript.add("user" to prompt)
             chatTranscript.add("assistant" to outputText)
             val promptToks = estimateTokens(prompt)
-            val genToks = estimateTokens(outputText).coerceAtLeast(chunkCount).coerceAtLeast(1)
+            val estGenToks = estimateTokens(outputText).coerceAtLeast(chunkCount).coerceAtLeast(1)
 
             var nativePrefill: Double? = null
             var nativeDecode: Double? = null
             var nativeTtftMs: Long? = null
+            var nativeDecodeCount: Int? = null
+            var nativePrefillCount: Int? = null
+            val nativeCtxCount: Int? = runCatching { conv.getTokenCount().takeIf { it > 0 } }.getOrNull()
             runCatching {
                 val info = conv.getBenchmarkInfo()
                 if (info.lastPrefillTokensPerSecond > 0.0) nativePrefill = info.lastPrefillTokensPerSecond
                 if (info.lastDecodeTokensPerSecond > 0.0) nativeDecode = info.lastDecodeTokensPerSecond
                 if (info.timeToFirstTokenInSecond > 0.0) nativeTtftMs = (info.timeToFirstTokenInSecond * 1000.0).toLong()
+                if (info.lastDecodeTokenCount > 0) nativeDecodeCount = info.lastDecodeTokenCount
+                if (info.lastPrefillTokenCount > 0) nativePrefillCount = info.lastPrefillTokenCount
             }
+
+            val memAfter = HardwareTelemetryProbe.captureProcessMemory()
+            val majfltDelta = (memAfter.majorFaults - memBefore.majorFaults).coerceAtLeast(0L)
+            if (majfltDelta > 0L || memAfter.swapMb >= 64L) {
+                // Immediately drop the extra KV snapshot if the OS began paging/swapping weights.
+                clearCheckpointUnsafe()
+            }
+            val finalGenToks = nativeDecodeCount ?: estGenToks
+            val finalPromptToks = nativeCtxCount ?: (nativePrefillCount ?: totalPromptToks)
 
             onUpdate(
                 ChatTurnUpdate(
                     textSoFar = outputText,
                     done = true,
-                    decodeTps = nativeDecode ?: (max(1, genToks - 1) / (decodeNs / 1_000_000_000.0)).coerceAtLeast(0.1),
+                    decodeTps = nativeDecode ?: (max(1, finalGenToks - 1) / (decodeNs / 1_000_000_000.0)).coerceAtLeast(0.1),
                     prefillTps = nativePrefill ?: (promptToks / (ttftNs / 1_000_000_000.0)).coerceAtLeast(0.1),
                     ttftMs = nativeTtftMs ?: (ttftNs / 1_000_000L),
                     loadTimeMs = loadTimeMs,
-                    generatedTokens = genToks,
-                    promptTokens = totalPromptToks,
+                    generatedTokens = finalGenToks,
+                    promptTokens = finalPromptToks,
                     shiftedTurnCount = trimmedCtx.trimmedTurnCount,
                     keptPrefixTokens = trimmedCtx.keptPrefixTokens,
                     didShiftNow = trimmedCtx.didShiftNow,
-                    didReuseShiftAnchor = trimmedCtx.didReuseAnchor
+                    didReuseShiftAnchor = trimmedCtx.didReuseAnchor,
+                    didCloneCheckpoint = didCloneCheckpoint,
+                    nativeContextTokens = nativeCtxCount,
+                    majorFaultDelta = majfltDelta,
+                    swapMb = memAfter.swapMb
                 )
             )
         }
@@ -1373,7 +1490,7 @@ class LiteRtLmRunner(private val context: Context) {
             SamplerConfig(topK = 1, topP = 1.0, temperature = 0.0)
         } else {
             SamplerConfig(
-                topK = config.topK,
+                topK = HybridOptimizer.resolveEffectiveTopK(config.topK, config),
                 topP = config.topP.toDouble(),
                 temperature = config.temperature.toDouble()
             )
@@ -1892,6 +2009,18 @@ class LiteRtLmRunner(private val context: Context) {
                 enableYnnpack = true,
                 cpuThreads = 3,
                 activationType = EngineActivationType.AUTO,
+                speculativeMode = SpeculativeMode.OFF,
+                filterKvChannels = true,
+                maxContextTokens = safeCtx,
+                affinityMask = CpuAffinityHelper.MASK_BIG_4_CORES
+            ),
+            CpuTuneCandidate(
+                id = "ynn_3t_int8",
+                label = "YNN • 3T • INT8+KV",
+                detail = "Winning 3T headroom + INT8 activations for lower DRAM BW",
+                enableYnnpack = true,
+                cpuThreads = 3,
+                activationType = EngineActivationType.INT8,
                 speculativeMode = SpeculativeMode.OFF,
                 filterKvChannels = true,
                 maxContextTokens = safeCtx,

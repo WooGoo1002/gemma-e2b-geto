@@ -2,7 +2,9 @@ package com.example.engine
 
 import com.example.model.AlternativeSwipeCodec
 import com.example.model.BackendMode
+import com.example.model.BandwidthMetrics
 import com.example.model.EngineActivationType
+import com.example.model.SpeculativeMode
 import com.example.model.TuningConfig
 import kotlin.math.max
 
@@ -91,8 +93,34 @@ object HybridOptimizer {
         enableDiskCache = true,
         smartContextTrim = true,
         contextShiftKeepGreeting = true,
-        contextShiftDiscardPct = DEFAULT_SHIFT_DISCARD_PCT
+        contextShiftDiscardPct = DEFAULT_SHIFT_DISCARD_PCT,
+        enableKvCloneCheckpoint = true,
+        enableL3TopKGuard = true
     )
+
+    /**
+     * Maximum real LPDDR5X bandwidth efficiency profile inside LiteRT-LM 0.21.0:
+     * combines the IR FP16 + YNN 3T winner with KV clone checkpointing, L3-safe Top-K,
+     * Context Shift, and enables native MTP Adaptive speculative decoding ONLY when the
+     * loaded .litertlm advertises real speculative head support.
+     */
+    fun applyBandwidthMaxPreset(
+        current: TuningConfig,
+        hasSpeculativeSupport: Boolean
+    ): TuningConfig = applyHybridWinnerPreset(current).copy(
+        presetName = if (hasSpeculativeSupport) "BW Max • MTP + YNN 3T" else "BW Max • IR FP16 + YNN 3T",
+        speculativeMode = if (hasSpeculativeSupport) SpeculativeMode.ADAPTIVE else SpeculativeMode.OFF,
+        speculativeLenience = 0.0f,
+        topK = current.topK.coerceAtMost(BandwidthMetrics.L3_CACHE_SAFE_TOP_K),
+        enableKvCloneCheckpoint = true,
+        enableL3TopKGuard = true,
+        enableSlidingWindowOpt = true,
+        filterKvChannels = true,
+        enableThinking = false
+    )
+
+    fun resolveEffectiveTopK(requestedTopK: Int, config: TuningConfig): Int =
+        BandwidthMetrics.effectiveTopK(requestedTopK, config.enableL3TopKGuard)
 
     fun reserveOutputTokensFor(maxContextTokens: Int): Int =
         (maxContextTokens / 5).coerceIn(MIN_RESERVE_OUTPUT_TOKENS, MAX_RESERVE_OUTPUT_TOKENS)
