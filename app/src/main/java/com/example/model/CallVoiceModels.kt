@@ -88,8 +88,8 @@ data class CallVoiceSettings(
 
 /**
  * Dynamic output-token capping & spoken-style system prompting for low-latency Call Mode.
- * Character calls stay brisk and punchy (48 / 96 / 144 tok); temporary AI Chat calls allow
- * slightly more room for factual answers (72 / 160 / 256 tok).
+ * Character calls get expressive room (96 / 192 / 320 tok); temporary AI Chat calls stay
+ * focused for factual answers (72 / 160 / 256 tok).
  */
 object CallTurnBudget {
 
@@ -103,9 +103,9 @@ object CallTurnBudget {
 
         return if (isCharacterMode) {
             when {
-                asksForDetail -> 144
-                isQuickTurn || words <= 5 -> 48
-                else -> 96
+                asksForDetail -> 320
+                isQuickTurn || words <= 5 -> 96
+                else -> 192
             }
         } else {
             when {
@@ -122,10 +122,10 @@ object CallTurnBudget {
         characterName: String? = null
     ): String {
         val sentenceTarget = when {
-            maxTokens <= 56 -> "1 short spoken sentence"
-            maxTokens <= 112 -> "1-2 concise spoken sentences"
-            maxTokens <= 176 -> "2-3 clear spoken sentences"
-            else -> "3-4 tight spoken sentences"
+            maxTokens <= 72 -> "1 short spoken sentence"
+            maxTokens <= 128 -> "1-2 natural spoken sentences"
+            maxTokens <= 224 -> "2-4 expressive spoken sentences"
+            else -> "3-5 flowing spoken sentences"
         }
         return if (isCharacterMode) {
             val who = characterName?.takeIf { it.isNotBlank() } ?: "your character"

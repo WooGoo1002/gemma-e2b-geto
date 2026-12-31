@@ -165,7 +165,10 @@ object HybridOptimizer {
                 rpBoostStyle = current.rpBoostStyle,
                 rpAntiSlopEnabled = current.rpAntiSlopEnabled,
                 rpCreativeSamplerEnabled = current.rpCreativeSamplerEnabled,
-                rpSceneGroundingEnabled = current.rpSceneGroundingEnabled
+                rpSceneGroundingEnabled = current.rpSceneGroundingEnabled,
+                rpInitiativeEnabled = current.rpInitiativeEnabled,
+                rpNsfwEnabled = current.rpNsfwEnabled,
+                rpDynamicEnabled = current.rpDynamicEnabled
             )
         }
         return current.copy(
@@ -183,7 +186,8 @@ object HybridOptimizer {
         isRoleplayMode: Boolean,
         temperatureOverride: Float? = null,
         topPOverride: Float? = null,
-        topKOverride: Int? = null
+        topKOverride: Int? = null,
+        latestUserMessage: String = ""
     ): EffectiveRoleplaySampler {
         val baseTemp = (temperatureOverride ?: config.temperature).coerceIn(0f, 2f)
         val baseTopP = (topPOverride ?: config.topP).coerceIn(0.1f, 1f)
@@ -202,34 +206,122 @@ object HybridOptimizer {
         }
 
         val style = config.rpBoostStyle
+        val isDynamic = config.rpDynamicEnabled || style == RoleplayBoostStyle.DYNAMIC
+        val dynamicShift = if (isDynamic) computeDynamicSamplerShift(latestUserMessage) else DynamicShift.NEUTRAL
+
+        // High Initiative and Mature/NSFW modes nudge sampling gently without pushing 2B models
+        // into POV drift or probability-tail word salad
+        val initTemp = if (config.rpInitiativeEnabled) 0.03f else 0f
+        val initTopP = if (config.rpInitiativeEnabled) 0.008f else 0f
+        val initTopK = if (config.rpInitiativeEnabled) 6 else 0
+        val initRep = if (config.rpInitiativeEnabled) 0.008f else 0f
+
+        val nsfwTemp = if (config.rpNsfwEnabled) 0.04f else 0f
+        val nsfwTopP = if (config.rpNsfwEnabled) 0.012f else 0f
+        val nsfwTopK = if (config.rpNsfwEnabled) 6 else 0
+        val nsfwRep = if (config.rpNsfwEnabled) 0.01f else 0f
+
         val effTemp = if (config.rpCreativeSamplerEnabled && temperatureOverride == null) {
-            maxOf(baseTemp, style.targetTempFloor).coerceIn(0f, 2f)
+            (maxOf(baseTemp, style.targetTempFloor) + dynamicShift.tempDelta + initTemp + nsfwTemp).coerceIn(0.2f, 1.03f)
         } else {
             baseTemp
         }
         val effTopP = if (config.rpCreativeSamplerEnabled && topPOverride == null) {
-            maxOf(baseTopP, style.targetTopP).coerceIn(0.1f, 1f)
+            (maxOf(baseTopP, style.targetTopP) + dynamicShift.topPDelta + initTopP + nsfwTopP).coerceIn(0.5f, 0.96f)
         } else {
             baseTopP
         }
         val effTopK = if (config.rpCreativeSamplerEnabled && topKOverride == null) {
-            // Creative Roleplay unlocks wider candidate vocabulary instead of capping at L3 <= 12
-            maxOf(rawTopK, style.targetTopK).coerceIn(1, 128)
+            // Creative Roleplay unlocks wider candidate vocabulary than L3 <= 12 while capping noisy tails
+            (maxOf(rawTopK, style.targetTopK) + dynamicShift.topKDelta + initTopK + nsfwTopK).coerceIn(16, 72)
         } else {
             resolveEffectiveTopK(rawTopK, config)
         }
 
         val useAntiSlop = config.rpAntiSlopEnabled
+        val effectiveNgram = if (useAntiSlop && style.ngramSize > 0) style.ngramSize else null
         return EffectiveRoleplaySampler(
             temperature = effTemp,
             topK = effTopK,
             topP = effTopP.toDouble(),
-            repetitionPenalty = if (useAntiSlop) style.repPenalty.coerceAtLeast(1.0f) else null,
-            repPenaltyWindow = if (useAntiSlop) 64 else null,
-            noRepeatNgramSize = if (useAntiSlop) style.ngramSize.coerceAtLeast(0) else null,
-            ngramWindow = if (useAntiSlop) 96 else null
+            repetitionPenalty = if (useAntiSlop) {
+                (style.repPenalty + dynamicShift.repPenaltyDelta + initRep + nsfwRep).coerceIn(1.0f, 1.08f)
+            } else null,
+            repPenaltyWindow = if (useAntiSlop) 96 else null,
+            noRepeatNgramSize = effectiveNgram,
+            ngramWindow = if (effectiveNgram != null) 128 else null
         )
     }
+
+    private val HIGH_INTENSITY_BEAT_REGEX = Regex(
+        """\b(kiss|touch|hold|whisper|shove|grab|run|fight|cry|scream|laugh|dark|blood|desire|breath|""" +
+            """moan|gasp|pant|arch|bite|grip|pin|press|slide|strip|pull|push|slam|threat|blade|gun|""" +
+            """heat|skin|neck|waist|hips|thigh|lips|bed|sheets|want|need|closer|harder|deeper|stop|now)\b""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val WARM_GENTLE_BEAT_REGEX = Regex(
+        """\b(cuddle|hug|snuggle|cozy|gentle|soft|calm|warm|sweet|tea|coffee|curry|cook|eat|dinner|""" +
+            """sleep|rest|nap|smile|headpat|pat|comfort|quiet|peaceful|relax|home|safe|thank|love|cute)\b""",
+        RegexOption.IGNORE_CASE
+    )
+
+    fun classifyRoleplayBeat(latestUserMessage: String): String {
+        val clean = latestUserMessage.trim()
+        if (clean.isEmpty()) return "steady"
+        val words = clean.split(Regex("\\s+")).count { it.isNotEmpty() }
+        val hasActionBlock = clean.contains('*')
+        val hasQuestion = clean.contains('?')
+        val hasWarmGentle = WARM_GENTLE_BEAT_REGEX.containsMatchIn(clean)
+        val hasHighIntensity = clean.contains('!') || clean.contains("...") || HIGH_INTENSITY_BEAT_REGEX.containsMatchIn(clean)
+        return when {
+            hasWarmGentle && !clean.contains('!') && !Regex("""\b(shove|fight|scream|blood|threat|blade|gun|slam|stop|harder)\b""", RegexOption.IGNORE_CASE).containsMatchIn(clean) -> "warm"
+            words >= 24 || (hasActionBlock && hasHighIntensity) || (hasHighIntensity && words >= 8) -> "intense"
+            words <= 6 && !hasActionBlock && !hasHighIntensity -> "casual"
+            hasQuestion && !hasActionBlock -> "question"
+            else -> "steady"
+        }
+    }
+
+    private data class DynamicShift(
+        val tempDelta: Float,
+        val topPDelta: Float,
+        val topKDelta: Int,
+        val repPenaltyDelta: Float
+    ) {
+        companion object {
+            val NEUTRAL = DynamicShift(0f, 0f, 0, 0f)
+        }
+    }
+
+    private fun computeDynamicSamplerShift(latestUserMessage: String): DynamicShift =
+        when (classifyRoleplayBeat(latestUserMessage)) {
+            "intense" -> DynamicShift(
+                tempDelta = 0.06f,
+                topPDelta = 0.015f,
+                topKDelta = 8,
+                repPenaltyDelta = 0.01f
+            )
+            "warm" -> DynamicShift(
+                tempDelta = -0.02f,
+                topPDelta = -0.01f,
+                topKDelta = -4,
+                repPenaltyDelta = 0f
+            )
+            "casual" -> DynamicShift(
+                tempDelta = -0.05f,
+                topPDelta = -0.015f,
+                topKDelta = -6,
+                repPenaltyDelta = -0.005f
+            )
+            "question" -> DynamicShift(
+                tempDelta = -0.03f,
+                topPDelta = -0.01f,
+                topKDelta = -4,
+                repPenaltyDelta = 0f
+            )
+            else -> DynamicShift.NEUTRAL
+        }
 
     fun resolveEffectiveTopK(requestedTopK: Int, config: TuningConfig): Int =
         BandwidthMetrics.effectiveTopK(requestedTopK, config.enableL3TopKGuard)
@@ -321,12 +413,17 @@ object HybridOptimizer {
         val targetRatio = (1.0 - (safeDiscardPct / 100.0)).coerceIn(0.45, 0.85)
         val targetBudget = max(keptPrefixToks + newToks, (inputBudget * targetRatio).toInt())
         val availableForTail = (targetBudget - keptPrefixToks - newToks).coerceAtLeast(0)
+        val hardTailLimit = (inputBudget - keptPrefixToks - newToks).coerceAtLeast(0)
+        val minRecentTurnsToKeep = 6 // Preserve active sub-scenes (last ~3 exchanges) across shifts
 
         var accumulated = 0
         var keepFromIndex = fullHistory.size
         for (i in fullHistory.size - 1 downTo nKeepTurns) {
             val t = turnTokens(fullHistory[i])
-            if (accumulated + t > availableForTail && keepFromIndex < fullHistory.size) {
+            val keptCount = fullHistory.size - keepFromIndex
+            val overTarget = accumulated + t > availableForTail && keepFromIndex < fullHistory.size
+            val needsMoreRecentTurns = keptCount < minRecentTurnsToKeep && (accumulated + t <= hardTailLimit)
+            if (overTarget && !needsMoreRecentTurns) {
                 break
             }
             accumulated += t
@@ -334,11 +431,17 @@ object HybridOptimizer {
         }
 
         // Align the shifted tail boundary onto a user turn so [greeting?] + [user, assistant, ...]
-        // preserves clean role alternation.
+        // preserves clean role alternation without cutting below the recent-turn window if possible.
         if (keepFromIndex in (nKeepTurns + 1) until fullHistory.size &&
             fullHistory[keepFromIndex].first == "assistant"
         ) {
-            keepFromIndex += 1
+            val prevIdx = keepFromIndex - 1
+            val prevTokens = turnTokens(fullHistory[prevIdx])
+            if (prevIdx >= nKeepTurns && (accumulated + prevTokens <= hardTailLimit)) {
+                keepFromIndex = prevIdx
+            } else {
+                keepFromIndex += 1
+            }
         }
 
         val prefix = if (canLockGreeting) listOf(fullHistory.first()) else emptyList()

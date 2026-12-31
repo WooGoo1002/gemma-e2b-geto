@@ -184,6 +184,9 @@ interface EdgeTuneDao {
             rpSceneGroundingOverride = :sceneGrounding,
             rpAntiSlopOverride = :antiSlop,
             rpCreativeSamplerOverride = :creativeSampler,
+            rpInitiativeOverride = :initiative,
+            rpNsfwOverride = :nsfw,
+            rpDynamicOverride = :dynamic,
             updatedAtMs = :updatedAtMs
         WHERE id = :id
         """
@@ -195,6 +198,9 @@ interface EdgeTuneDao {
         sceneGrounding: Boolean?,
         antiSlop: Boolean?,
         creativeSampler: Boolean?,
+        initiative: Boolean?,
+        nsfw: Boolean?,
+        dynamic: Boolean?,
         updatedAtMs: Long
     )
 

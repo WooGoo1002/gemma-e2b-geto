@@ -175,5 +175,10 @@ class MediaTekNpuProbeTest {
         MediaTekNpuProbe.clearAbiLogs()
         MediaTekNpuProbe.appendAbiLog("TestRunner", "INFO", "mt6897 probe ready")
         assertTrue(MediaTekNpuProbe.formatAbiLogsForCopy().contains("mt6897 probe ready"))
+
+        val scanTmp = MediaTekNpuProbe.scanEnvironment(ctx, com.example.model.NpuDispatchSource.LOCAL_TMP_STAGED)
+        assertTrue(scanTmp.systemLibraries.any { it.path == "/vendor/lib64/libneuron_runtime.so" })
+        assertTrue(scanTmp.systemLibraries.any { it.path == "/vendor/lib64/libneuron_runtime.7.so" })
+        assertFalse(scanTmp.bundledDispatchFound)
     }
 }

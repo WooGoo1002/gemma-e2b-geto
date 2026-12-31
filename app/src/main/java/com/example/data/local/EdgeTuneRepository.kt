@@ -149,7 +149,10 @@ class EdgeTuneRepository(private val dao: EdgeTuneDao) {
         style: RoleplayBoostStyle?,
         sceneGrounding: Boolean?,
         antiSlop: Boolean?,
-        creativeSampler: Boolean?
+        creativeSampler: Boolean?,
+        initiative: Boolean? = null,
+        nsfw: Boolean? = null,
+        dynamic: Boolean? = null
     ) = dao.updateCharacterRoleplayBoost(
         id = characterId,
         enabled = enabled,
@@ -157,6 +160,9 @@ class EdgeTuneRepository(private val dao: EdgeTuneDao) {
         sceneGrounding = sceneGrounding,
         antiSlop = antiSlop,
         creativeSampler = creativeSampler,
+        initiative = initiative,
+        nsfw = nsfw,
+        dynamic = dynamic,
         updatedAtMs = System.currentTimeMillis()
     )
 

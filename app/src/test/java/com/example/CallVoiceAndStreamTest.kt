@@ -51,14 +51,14 @@ class CallVoiceAndStreamTest {
     }
 
     @Test
-    fun dynamicTokenCapIsLowForCharactersAndSlightlyHigherForTempChat() {
+    fun dynamicTokenCapGivesRoleplayCallsMoreRoomWhileKeepingTempChatFocused() {
         val shortChar = CallTurnBudget.computeDynamicCap("Hey!", isCharacterMode = true)
         val midChar = CallTurnBudget.computeDynamicCap("How is your evening going at the station?", isCharacterMode = true)
         val longChar = CallTurnBudget.computeDynamicCap("Explain why the reactor core went offline last night.", isCharacterMode = true)
 
-        assertEquals(48, shortChar)
-        assertEquals(96, midChar)
-        assertEquals(144, longChar)
+        assertEquals(96, shortChar)
+        assertEquals(192, midChar)
+        assertEquals(320, longChar)
 
         val shortTemp = CallTurnBudget.computeDynamicCap("Hey!", isCharacterMode = false)
         val midTemp = CallTurnBudget.computeDynamicCap("What is the weather like in Tokyo in winter?", isCharacterMode = false)
@@ -68,9 +68,9 @@ class CallVoiceAndStreamTest {
         assertEquals(160, midTemp)
         assertEquals(256, longTemp)
 
-        assertTrue(shortChar < shortTemp)
-        assertTrue(midChar < midTemp)
-        assertTrue(longChar < longTemp)
+        assertTrue(shortChar > shortTemp)
+        assertTrue(midChar > midTemp)
+        assertTrue(longChar > longTemp)
 
         val charSys = CallTurnBudget.buildCallSystemAppendix(true, shortChar, "Aria")
         assertTrue(charSys.contains("Aria"))

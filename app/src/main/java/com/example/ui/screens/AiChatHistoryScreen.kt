@@ -24,6 +24,7 @@ import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ChatBubbleOutline
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Delete
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.MoreVert
@@ -72,6 +73,7 @@ fun AiChatHistoryScreen(
     onSelectSession: (String) -> Unit,
     onRenameSession: (String, String) -> Unit,
     onDeleteSession: (String) -> Unit,
+    onExportSession: (AiChatSessionSummary) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     BackHandler(onBack = onBack)
@@ -243,6 +245,7 @@ fun AiChatHistoryScreen(
                             isActive = summary.session.id == activeSessionId,
                             onSelect = { onSelectSession(summary.session.id) },
                             onRename = { renameTarget = summary },
+                            onExport = { onExportSession(summary) },
                             onDelete = { deleteTarget = summary }
                         )
                     }
@@ -317,6 +320,7 @@ private fun AiHistoryThreadCard(
     isActive: Boolean,
     onSelect: () -> Unit,
     onRename: () -> Unit,
+    onExport: () -> Unit,
     onDelete: () -> Unit
 ) {
     val colorScheme = MaterialTheme.colorScheme
@@ -407,6 +411,16 @@ private fun AiHistoryThreadCard(
                                 menuExpanded = false
                                 onRename()
                             }
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Export") },
+                            leadingIcon = { Icon(Icons.Rounded.Download, contentDescription = null) },
+                            enabled = summary.messageCount > 0,
+                            onClick = {
+                                menuExpanded = false
+                                onExport()
+                            },
+                            modifier = Modifier.testTag("ai_history_export_${summary.session.id}")
                         )
                         DropdownMenuItem(
                             text = { Text("Delete", color = colorScheme.error) },

@@ -38,6 +38,7 @@ import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.RecordVoiceOver
@@ -117,6 +118,8 @@ import com.example.model.ChatAttachment
 import com.example.ui.components.AttachMediaSheet
 import com.example.ui.components.MessageAttachmentRow
 import com.example.ui.components.PendingAttachmentStrip
+import com.example.model.LiveMonitorConfig
+import com.example.ui.components.LiveMonitorSettingsDialog
 import com.example.ui.components.TokenMonitorStrip
 import com.example.ui.components.backendAccent
 import com.example.ui.theme.MonoMetricSmall
@@ -156,6 +159,7 @@ fun ChatScreen(
     onStop: () -> Unit,
     onNewChat: () -> Unit,
     onOpenHistory: () -> Unit = {},
+    onExportConversation: () -> Unit = {},
     onRegenerateLast: () -> Unit = {},
     onCycleAlternative: (Long, Int) -> Unit = { _, _ -> },
     onPickModel: () -> Unit,
@@ -178,6 +182,8 @@ fun ChatScreen(
     onRemovePendingAttachment: (String) -> Unit = {},
     onStartCall: () -> Unit = {},
     onOpenVoiceTuning: () -> Unit = {},
+    liveMonitorConfig: LiveMonitorConfig = LiveMonitorConfig(),
+    onUpdateLiveMonitorConfig: ((LiveMonitorConfig) -> LiveMonitorConfig) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val colorScheme = MaterialTheme.colorScheme
@@ -188,6 +194,7 @@ fun ChatScreen(
     val modelReady = modelState is ModelImportState.Ready
     var showTempDialog by remember { mutableStateOf(false) }
     var showContextShiftDialog by remember { mutableStateOf(false) }
+    var showMonitorSettings by remember { mutableStateOf(false) }
     var showAttachSheet by remember { mutableStateOf(false) }
     var toolsMenuExpanded by remember { mutableStateOf(false) }
 
@@ -362,6 +369,16 @@ fun ChatScreen(
                                     modifier = Modifier.testTag("chat_menu_history")
                                 )
                                 DropdownMenuItem(
+                                    text = { Text("Export Conversation") },
+                                    leadingIcon = { Icon(Icons.Rounded.Download, contentDescription = null) },
+                                    enabled = messages.isNotEmpty(),
+                                    onClick = {
+                                        toolsMenuExpanded = false
+                                        onExportConversation()
+                                    },
+                                    modifier = Modifier.testTag("chat_menu_export")
+                                )
+                                DropdownMenuItem(
                                     text = { Text("Temperature (${String.format(Locale.US, "%.2f", tuningConfig.temperature)})") },
                                     leadingIcon = { Icon(Icons.Rounded.Thermostat, contentDescription = null) },
                                     onClick = {
@@ -519,8 +536,18 @@ fun ChatScreen(
                     shiftedTurnCount = liveTokenStats.shiftedTurnCount,
                     achievedBandwidthGbps = liveTokenStats.achievedBandwidthGbps,
                     didCloneCheckpoint = liveTokenStats.didCloneCheckpoint,
+                    monitorConfig = liveMonitorConfig,
+                    onCustomizeClick = { showMonitorSettings = true },
                     testTag = "chat_token_monitor"
                 )
+
+                if (showMonitorSettings) {
+                    LiveMonitorSettingsDialog(
+                        config = liveMonitorConfig,
+                        onUpdate = onUpdateLiveMonitorConfig,
+                        onDismiss = { showMonitorSettings = false }
+                    )
+                }
 
                 AnimatedVisibility(visible = modelState is ModelImportState.Importing) {
                     val importing = modelState as? ModelImportState.Importing

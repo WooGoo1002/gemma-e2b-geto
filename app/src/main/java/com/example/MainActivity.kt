@@ -82,6 +82,9 @@ import com.example.engine.MediaTekNpuProbe
 import com.example.model.AppThemeMode
 import com.example.model.CallVoiceSettings
 import com.example.model.CharacterCardCodec
+import com.example.model.ChatExportFormat
+import com.example.model.ChatHistoryExporter
+import com.example.ui.components.ExportConversationDialog
 import com.example.ui.components.VoiceTuningSheet
 import com.example.ui.screens.AiChatHistoryScreen
 import com.example.ui.screens.ArenaScreen
@@ -162,6 +165,8 @@ private fun EdgeTuneRoot(
     var showCardEditor by remember { mutableStateOf(false) }
     var editingCard by remember { mutableStateOf<CharacterCardEntity?>(null) }
     var pendingExportCard by remember { mutableStateOf<CharacterCardEntity?>(null) }
+    var exportDialogTarget by remember { mutableStateOf<PendingChatExport?>(null) }
+    var pendingChatExport by remember { mutableStateOf<Pair<PendingChatExport, ChatExportFormat>?>(null) }
 
     var topToastMessage by remember { mutableStateOf<String?>(null) }
     var topToastJob by remember { mutableStateOf<Job?>(null) }
@@ -227,6 +232,8 @@ private fun EdgeTuneRoot(
     val storageBreakdown by vm.storageBreakdown.collectAsStateWithLifecycle()
     val isCleaningStorage by vm.isCleaningStorage.collectAsStateWithLifecycle()
     val chatFontSizeSp by vm.chatFontSizeSp.collectAsStateWithLifecycle()
+    val liveMonitorConfig by vm.liveMonitorConfig.collectAsStateWithLifecycle()
+    val arenaLiveStats by vm.arenaLiveStats.collectAsStateWithLifecycle()
     val appThemeMode by vm.appThemeMode.collectAsStateWithLifecycle()
     val appColorTheme by vm.appColorTheme.collectAsStateWithLifecycle()
     val webSearchEnabled by vm.webSearchEnabled.collectAsStateWithLifecycle()
@@ -416,6 +423,34 @@ private fun EdgeTuneRoot(
             }
         }
     }
+
+    fun handleChatExportResult(uri: android.net.Uri?) {
+        val pending = pendingChatExport
+        pendingChatExport = null
+        if (uri == null || pending == null) return
+        val (target, format) = pending
+        val onResult: (Result<Int>) -> Unit = { result ->
+            result.onSuccess { count ->
+                showTopToast("Exported $count ${if (count == 1) "message" else "messages"} (.${format.extension})")
+            }.onFailure { err ->
+                showTopToast(err.localizedMessage ?: "Conversation export failed.")
+            }
+        }
+        when (target) {
+            is PendingChatExport.AiSession ->
+                vm.exportAiSessionToUri(target.sessionId, format, uri, onResult)
+            is PendingChatExport.CharacterSession ->
+                vm.exportCharacterSessionToUri(target.characterId, target.sessionId, format, uri, onResult)
+        }
+    }
+
+    val exportChatJsonlLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument(ChatExportFormat.JSONL.mimeType)
+    ) { uri -> handleChatExportResult(uri) }
+
+    val exportChatTxtLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.CreateDocument(ChatExportFormat.PLAIN_TEXT.mimeType)
+    ) { uri -> handleChatExportResult(uri) }
 
     val notificationPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -732,7 +767,10 @@ private fun EdgeTuneRoot(
                                             vm.cleanHeavyStorageJunk { res ->
                                                 showTopToast("Freed ${StorageCleanupManager.formatBytes(res.bytesFreed)} (${res.itemsDeleted} files)")
                                             }
-                                        }
+                                        },
+                                        arenaLiveStats = arenaLiveStats,
+                                        liveMonitorConfig = liveMonitorConfig,
+                                        onUpdateLiveMonitorConfig = vm::updateLiveMonitorConfig
                                     )
 
                                     LabPage.ROOFLINE -> {
@@ -778,10 +816,12 @@ private fun EdgeTuneRoot(
                                             vm.setChatFontSizeSp(sp)
                                         },
                                         tuningConfig = tuningConfig,
-                                        onSaveGlobalRoleplayBoost = { en, st, sg, aslop, cs ->
-                                            vm.applyRoleplayBoostSettings(en, st, sg, aslop, cs)
+                                        onSaveGlobalRoleplayBoost = { rpSettings ->
+                                            vm.applyRoleplayBoostSettings(rpSettings)
                                             showTopToast(context.getString(R.string.rp_boost_saved_snackbar))
                                         },
+                                        liveMonitorConfig = liveMonitorConfig,
+                                        onUpdateLiveMonitorConfig = vm::updateLiveMonitorConfig,
                                         isServerRunning = serverState.isRunning,
                                         serverPort = serverState.activePort,
                                         onOpenServer = { showServerOverlay = true },
@@ -830,7 +870,13 @@ private fun EdgeTuneRoot(
                                                 showAiChatHistory = false
                                             },
                                             onRenameSession = vm::renameAiChatSession,
-                                            onDeleteSession = vm::deleteAiChatSession
+                                            onDeleteSession = vm::deleteAiChatSession,
+                                            onExportSession = { summary ->
+                                                exportDialogTarget = PendingChatExport.AiSession(
+                                                    sessionId = summary.session.id,
+                                                    title = summary.session.title
+                                                )
+                                            }
                                         )
                                     } else {
                                         ChatScreen(
@@ -862,6 +908,17 @@ private fun EdgeTuneRoot(
                                             onStop = vm::stopChat,
                                             onNewChat = vm::startNewChat,
                                             onOpenHistory = { showAiChatHistory = true },
+                                            onExportConversation = {
+                                                val sid = activeAiSessionId
+                                                if (sid != null) {
+                                                    exportDialogTarget = PendingChatExport.AiSession(
+                                                        sessionId = sid,
+                                                        title = activeAiSession?.title ?: "New Chat"
+                                                    )
+                                                } else {
+                                                    showTopToast("No saved conversation to export.")
+                                                }
+                                            },
                                             onRegenerateLast = vm::regenerateLastAssistantReply,
                                             onCycleAlternative = vm::cycleAssistantAlternative,
                                             onPickModel = { modelPicker.launch(arrayOf("*/*")) },
@@ -897,6 +954,8 @@ private fun EdgeTuneRoot(
                                             pendingAttachments = chatPendingAttachments,
                                             imageMaxEdgePx = imageMaxEdgePx,
                                             isProcessingAttachment = isProcessingAttachment,
+                                            liveMonitorConfig = liveMonitorConfig,
+                                            onUpdateLiveMonitorConfig = vm::updateLiveMonitorConfig,
                                             onImageMaxEdgeChange = vm::setImageMaxEdgePx,
                                             onPickImageUri = { uri ->
                                                 vm.attachImageToChat(uri) { err -> showTopToast(err) }
@@ -936,6 +995,14 @@ private fun EdgeTuneRoot(
                                             onRenameSession = vm::renameCharacterSession,
                                             onDeleteSession = { sid ->
                                                 vm.deleteCharacterSession(activeCharacter.id, sid)
+                                            },
+                                            onExportSession = { summary ->
+                                                exportDialogTarget = PendingChatExport.CharacterSession(
+                                                    characterId = activeCharacter.id,
+                                                    characterName = activeCharacter.name,
+                                                    sessionId = summary.session.id,
+                                                    title = summary.session.title
+                                                )
                                             }
                                         )
                                     } else if (activeCharacter != null) {
@@ -961,6 +1028,19 @@ private fun EdgeTuneRoot(
                                                 vm.closeCharacterChat()
                                             },
                                             onOpenHistory = { showCharacterHistory = true },
+                                            onExportConversation = {
+                                                val sid = activeSessionId
+                                                if (sid != null) {
+                                                    exportDialogTarget = PendingChatExport.CharacterSession(
+                                                        characterId = activeCharacter.id,
+                                                        characterName = activeCharacter.name,
+                                                        sessionId = sid,
+                                                        title = activeSession?.title ?: "Main Chat"
+                                                    )
+                                                } else {
+                                                    showTopToast("No saved conversation to export.")
+                                                }
+                                            },
                                             onNewChatThread = {
                                                 vm.createNewCharacterSession(activeCharacter.id)
                                                 showTopToast("New chat thread started")
@@ -1028,17 +1108,13 @@ private fun EdgeTuneRoot(
                                                     else "Context Shift OFF"
                                                 )
                                             },
-                                            onUpdateCharacterRoleplayBoost = { en, st, sg, aslop, cs ->
+                                            onUpdateCharacterRoleplayBoost = { rpSettings ->
                                                 vm.updateCharacterRoleplayBoost(
                                                     characterId = activeCharacter.id,
-                                                    enabled = en,
-                                                    style = st,
-                                                    sceneGrounding = sg,
-                                                    antiSlop = aslop,
-                                                    creativeSampler = cs
+                                                    settings = rpSettings
                                                 )
                                                 showTopToast(
-                                                    if (en) "Saved for ${activeCharacter.name} (${st.label})"
+                                                    if (rpSettings.enabled) "Saved for ${activeCharacter.name} (${rpSettings.style.label})"
                                                     else "Roleplay Boost off for ${activeCharacter.name}"
                                                 )
                                             },
@@ -1046,10 +1122,12 @@ private fun EdgeTuneRoot(
                                                 vm.resetCharacterRoleplayBoost(activeCharacter.id)
                                                 showTopToast("${activeCharacter.name} set to Global Default")
                                             },
-                                            onSaveGlobalRoleplayBoost = { en, st, sg, aslop, cs ->
-                                                vm.applyRoleplayBoostSettings(en, st, sg, aslop, cs)
+                                            onSaveGlobalRoleplayBoost = { rpSettings ->
+                                                vm.applyRoleplayBoostSettings(rpSettings)
                                                 showTopToast("Global default Roleplay Boost saved")
                                             },
+                                            liveMonitorConfig = liveMonitorConfig,
+                                            onUpdateLiveMonitorConfig = vm::updateLiveMonitorConfig,
                                             onOpenOtherSettings = { activeLabPage = LabPage.TELEMETRY },
                                             pendingAttachments = characterPendingAttachments,
                                             imageMaxEdgePx = imageMaxEdgePx,
@@ -1340,4 +1418,45 @@ private fun EdgeTuneRoot(
             onDismissPreviewError = vm::clearVoicePreviewError
         )
     }
+
+    exportDialogTarget?.let { target ->
+        val displayTitle = when (target) {
+            is PendingChatExport.AiSession -> target.title
+            is PendingChatExport.CharacterSession -> "${target.characterName} • ${target.title}"
+        }
+        ExportConversationDialog(
+            conversationTitle = displayTitle,
+            onDismiss = { exportDialogTarget = null },
+            onSelectFormat = { format ->
+                exportDialogTarget = null
+                pendingChatExport = target to format
+                val suggestedName = when (target) {
+                    is PendingChatExport.AiSession -> ChatHistoryExporter.formatExportFileName(
+                        primaryName = target.title,
+                        sessionTitle = null,
+                        format = format
+                    )
+                    is PendingChatExport.CharacterSession -> ChatHistoryExporter.formatExportFileName(
+                        primaryName = target.characterName,
+                        sessionTitle = target.title,
+                        format = format
+                    )
+                }
+                when (format) {
+                    ChatExportFormat.JSONL -> exportChatJsonlLauncher.launch(suggestedName)
+                    ChatExportFormat.PLAIN_TEXT -> exportChatTxtLauncher.launch(suggestedName)
+                }
+            }
+        )
+    }
+}
+
+private sealed interface PendingChatExport {
+    data class AiSession(val sessionId: String, val title: String) : PendingChatExport
+    data class CharacterSession(
+        val characterId: String,
+        val characterName: String,
+        val sessionId: String,
+        val title: String
+    ) : PendingChatExport
 }

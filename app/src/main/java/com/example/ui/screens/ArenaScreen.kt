@@ -20,6 +20,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CheckCircle
@@ -50,6 +51,11 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -69,6 +75,7 @@ import com.example.model.CpuTuneCandidate
 import com.example.model.GpuAutoTuneState
 import com.example.model.GpuTuneCandidate
 import com.example.model.HardwareSnapshot
+import com.example.model.LiveMonitorConfig
 import com.example.model.ModelDiagnostics
 import com.example.model.ModelImportState
 import com.example.model.NpuDispatchSource
@@ -80,9 +87,11 @@ import com.example.ui.components.AgniteLogoMark
 import com.example.ui.components.BandwidthWallCard
 import com.example.ui.components.CpuLabCard
 import com.example.ui.components.GpuLabCard
+import com.example.ui.components.LiveMonitorSettingsDialog
 import com.example.ui.components.NpuLabCard
 import com.example.ui.components.RecordTargetCard
 import com.example.ui.components.StatusPill
+import com.example.ui.components.TokenMonitorStrip
 import com.example.ui.components.backendAccent
 import com.example.ui.components.backendContainer
 import com.example.ui.components.backendOnContainer
@@ -91,6 +100,7 @@ import com.example.ui.theme.MonoMetricLarge
 import com.example.ui.theme.MonoMetricMedium
 import com.example.ui.theme.MonoMetricSmall
 import com.example.ui.viewmodel.ArenaRunMode
+import com.example.ui.viewmodel.LiveTokenStats
 import com.example.util.StorageBreakdown
 import com.example.util.StorageCleanupManager
 
@@ -172,10 +182,14 @@ fun ArenaScreen(
     storageBreakdown: StorageBreakdown = StorageBreakdown(),
     isCleaningStorage: Boolean = false,
     onCleanHeavyStorage: () -> Unit = {},
+    arenaLiveStats: LiveTokenStats = LiveTokenStats(),
+    liveMonitorConfig: LiveMonitorConfig = LiveMonitorConfig(),
+    onUpdateLiveMonitorConfig: ((LiveMonitorConfig) -> LiveMonitorConfig) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val colorScheme = MaterialTheme.colorScheme
     val modelReady = modelState is ModelImportState.Ready
+    var showMonitorSettings by remember { mutableStateOf(false) }
 
     BoxWithConstraints(modifier = modifier.fillMaxSize()) {
         val isWide = maxWidth >= 700.dp
@@ -570,20 +584,35 @@ fun ArenaScreen(
 
             // Side-by-side Results Section
             item {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Text(
-                        text = "Live Backend Arena",
-                        style = MaterialTheme.typography.titleMedium,
-                        color = colorScheme.onSurface
-                    )
-                    Text(
-                        text = "Sequential execution prevents 12 GB OOM",
-                        style = MaterialTheme.typography.labelMedium,
-                        color = colorScheme.onSurfaceVariant
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "Live Backend Arena",
+                            style = MaterialTheme.typography.titleMedium,
+                            color = colorScheme.onSurface
+                        )
+                        Text(
+                            text = "Sequential execution prevents 12 GB OOM",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = colorScheme.onSurfaceVariant
+                        )
+                    }
+                    TokenMonitorStrip(
+                        isStreaming = isRunning,
+                        liveDecodeTps = arenaLiveStats.liveDecodeTps,
+                        lastDecodeTps = arenaLiveStats.lastDecodeTps,
+                        lastGeneratedTokens = arenaLiveStats.lastGeneratedTokens,
+                        contextTokensUsed = arenaLiveStats.promptTokens,
+                        maxContextTokens = tuningConfig.maxContextTokens,
+                        ttftMs = arenaLiveStats.lastTtftMs,
+                        achievedBandwidthGbps = arenaLiveStats.achievedBandwidthGbps,
+                        monitorConfig = liveMonitorConfig,
+                        onCustomizeClick = { showMonitorSettings = true },
+                        testTag = "arena_token_monitor"
                     )
                 }
             }
@@ -623,6 +652,14 @@ fun ArenaScreen(
 
             item { Spacer(modifier = Modifier.height(8.dp)) }
         }
+    }
+
+    if (showMonitorSettings) {
+        LiveMonitorSettingsDialog(
+            config = liveMonitorConfig,
+            onUpdate = onUpdateLiveMonitorConfig,
+            onDismiss = { showMonitorSettings = false }
+        )
     }
 }
 
@@ -1104,13 +1141,18 @@ private fun RaceSlotCard(
                         style = MaterialTheme.typography.labelSmall,
                         color = colorScheme.onSurfaceVariant
                     )
+                    val displayDecode = slot.decodeTps ?: slot.liveDecodeTps
                     Text(
-                        text = slot.decodeTps?.let { String.format("%.1f", it) } ?: "--",
+                        text = displayDecode?.let { String.format("%.1f", it) } ?: "--",
                         style = MonoMetricLarge,
-                        color = colorScheme.onSurface
+                        color = if (slot.phase == SlotRunPhase.DECODING && displayDecode != null) accent else colorScheme.onSurface
                     )
                     Text(
-                        text = "tok/s",
+                        text = if (slot.phase == SlotRunPhase.DECODING && slot.decodeTps == null && displayDecode != null) {
+                            "tok/s live"
+                        } else {
+                            "tok/s"
+                        },
                         style = MonoMetricSmall,
                         color = colorScheme.onSurfaceVariant
                     )
@@ -1176,15 +1218,27 @@ private fun RaceSlotCard(
                 )
             }
 
-            // Output / error box
+            // Scrollable output / error box so all four outputs can be inspected end-to-end
+            val outputScrollState = rememberScrollState()
+            LaunchedEffect(slot.streamedText.length, slot.phase) {
+                if (slot.phase == SlotRunPhase.DECODING && outputScrollState.maxValue > 0) {
+                    outputScrollState.scrollTo(outputScrollState.maxValue)
+                }
+            }
             Surface(
                 shape = MaterialTheme.shapes.small,
                 color = colorScheme.surface,
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(108.dp)
+                    .height(164.dp)
             ) {
-                Box(modifier = Modifier.padding(10.dp)) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(outputScrollState)
+                        .padding(10.dp)
+                        .testTag("arena_slot_output_${slot.mode.name.lowercase()}")
+                ) {
                     val body = when {
                         slot.errorMessage != null -> slot.errorMessage
                         slot.streamedText.isNotEmpty() -> slot.streamedText
@@ -1201,8 +1255,7 @@ private fun RaceSlotCard(
                             colorScheme.error
                         } else {
                             colorScheme.onSurfaceVariant
-                        },
-                        overflow = TextOverflow.Ellipsis
+                        }
                     )
                 }
             }

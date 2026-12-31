@@ -39,6 +39,7 @@ import androidx.compose.material.icons.rounded.Palette
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.Thermostat
+import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -51,6 +52,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
@@ -75,8 +77,11 @@ import com.example.model.AppColorTheme
 import com.example.model.AppThemeMode
 import com.example.model.BackendMode
 import com.example.model.HardwareSnapshot
+import com.example.model.LiveMonitorConfig
+import com.example.model.RoleplayBoostSettings
 import com.example.model.RoleplayBoostStyle
 import com.example.model.TuningConfig
+import com.example.ui.components.LiveMonitorToggleChips
 import com.example.ui.components.RoleplayBoostDialog
 import com.example.ui.components.StatusPill
 import com.example.ui.components.backendAccent
@@ -110,7 +115,9 @@ fun TelemetryScreen(
     chatFontSizeSp: Int = 16,
     onChatFontSizeChange: (Int) -> Unit = {},
     tuningConfig: TuningConfig = TuningConfig(),
-    onSaveGlobalRoleplayBoost: (Boolean, RoleplayBoostStyle, Boolean, Boolean, Boolean) -> Unit = { _, _, _, _, _ -> },
+    onSaveGlobalRoleplayBoost: (RoleplayBoostSettings) -> Unit = {},
+    liveMonitorConfig: LiveMonitorConfig = LiveMonitorConfig(),
+    onUpdateLiveMonitorConfig: ((LiveMonitorConfig) -> LiveMonitorConfig) -> Unit = {},
     isServerRunning: Boolean = false,
     serverPort: Int = 8080,
     onOpenServer: () -> Unit = {},
@@ -639,6 +646,70 @@ fun TelemetryScreen(
                             tint = colorScheme.onSurfaceVariant
                         )
                     }
+                }
+            }
+        }
+
+        // Live Monitor Display customization card
+        item {
+            Surface(
+                shape = MaterialTheme.shapes.large,
+                color = colorScheme.surfaceContainerHigh,
+                tonalElevation = 1.dp,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("settings_live_monitor_card")
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            modifier = Modifier.weight(1f),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Tune,
+                                contentDescription = null,
+                                tint = if (liveMonitorConfig.visible) colorScheme.primary else colorScheme.onSurfaceVariant
+                            )
+                            Column {
+                                Text(
+                                    text = stringResource(R.string.live_monitor_settings_title),
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = colorScheme.onSurface
+                                )
+                                Text(
+                                    text = if (liveMonitorConfig.visible) {
+                                        "Choose which live stats appear in Chat & Arena"
+                                    } else {
+                                        "Hidden in Chat & Arena"
+                                    },
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                        Switch(
+                            checked = liveMonitorConfig.visible,
+                            onCheckedChange = { checked ->
+                                onUpdateLiveMonitorConfig { it.copy(visible = checked) }
+                            },
+                            modifier = Modifier.testTag("settings_live_monitor_visible_switch")
+                        )
+                    }
+                    LiveMonitorToggleChips(
+                        config = liveMonitorConfig,
+                        onUpdate = onUpdateLiveMonitorConfig
+                    )
                 }
             }
         }

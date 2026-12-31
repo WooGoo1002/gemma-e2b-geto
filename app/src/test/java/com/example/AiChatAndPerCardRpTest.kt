@@ -172,6 +172,18 @@ class AiChatAndPerCardRpTest {
                 assertEquals(1, c.getInt(5))
             }
 
+            // Migrate 7 -> 8 and verify new per-card Roleplay Boost override columns are added cleanly
+            EdgeTuneDatabase.MIGRATION_7_8.migrate(db)
+            db.query(
+                "SELECT `name`, `rpInitiativeOverride`, `rpNsfwOverride`, `rpDynamicOverride` FROM `character_cards` WHERE `id` = 'card_1'"
+            ).use { c ->
+                assertTrue(c.moveToFirst())
+                assertEquals("Lyra", c.getString(0))
+                assertTrue(c.isNull(1))
+                assertTrue(c.isNull(2))
+                assertTrue(c.isNull(3))
+            }
+
             db.query("SELECT COUNT(*) FROM `ai_chat_messages` WHERE `sessionId` = 'ai_1'").use { c ->
                 assertTrue(c.moveToFirst())
                 assertEquals(1, c.getInt(0))
@@ -249,7 +261,10 @@ class AiChatAndPerCardRpTest {
             rpBoostStyleOverride = RoleplayBoostStyle.VIVID.name,
             rpAntiSlopOverride = false,
             rpCreativeSamplerOverride = true,
-            rpSceneGroundingOverride = false
+            rpSceneGroundingOverride = false,
+            rpInitiativeOverride = true,
+            rpNsfwOverride = true,
+            rpDynamicOverride = false
         )
         val json = CharacterCardCodec.encodeV2Json(original)
         val decoded = CharacterCardCodec.parseJson(json)
@@ -259,12 +274,18 @@ class AiChatAndPerCardRpTest {
         assertEquals(false, decoded.rpAntiSlopOverride)
         assertEquals(true, decoded.rpCreativeSamplerOverride)
         assertEquals(false, decoded.rpSceneGroundingOverride)
+        assertEquals(true, decoded.rpInitiativeOverride)
+        assertEquals(true, decoded.rpNsfwOverride)
+        assertEquals(false, decoded.rpDynamicOverride)
 
         val plain = CharacterCardCodec.parseJson(
             CharacterCardCodec.encodeV2Json(CharacterCardEntity(id = "plain", name = "Plain"))
         )
         assertNull(plain.rpBoostEnabledOverride)
         assertNull(plain.rpBoostStyleOverride)
+        assertNull(plain.rpInitiativeOverride)
+        assertNull(plain.rpNsfwOverride)
+        assertNull(plain.rpDynamicOverride)
         assertFalse(plain.hasCustomRpBoost)
     }
 

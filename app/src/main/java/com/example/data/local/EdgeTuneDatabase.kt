@@ -17,7 +17,7 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         AiChatSessionEntity::class,
         AiChatMessageEntity::class
     ],
-    version = 7,
+    version = 8,
     exportSchema = false
 )
 abstract class EdgeTuneDatabase : RoomDatabase() {
@@ -205,6 +205,14 @@ abstract class EdgeTuneDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_7_8 = object : Migration(7, 8) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `character_cards` ADD COLUMN `rpInitiativeOverride` INTEGER")
+                db.execSQL("ALTER TABLE `character_cards` ADD COLUMN `rpNsfwOverride` INTEGER")
+                db.execSQL("ALTER TABLE `character_cards` ADD COLUMN `rpDynamicOverride` INTEGER")
+            }
+        }
+
         @Volatile
         private var INSTANCE: EdgeTuneDatabase? = null
 
@@ -215,7 +223,15 @@ abstract class EdgeTuneDatabase : RoomDatabase() {
                     EdgeTuneDatabase::class.java,
                     "edgetune_g4.db"
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7)
+                    .addMigrations(
+                        MIGRATION_1_2,
+                        MIGRATION_2_3,
+                        MIGRATION_3_4,
+                        MIGRATION_4_5,
+                        MIGRATION_5_6,
+                        MIGRATION_6_7,
+                        MIGRATION_7_8
+                    )
                     .build()
                     .also { INSTANCE = it }
             }

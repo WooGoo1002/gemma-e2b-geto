@@ -172,8 +172,10 @@ object MediaTekNpuProbe {
         "libneuronusdk_adapter.9.mtk.so" to "/system_ext/lib64/libneuronusdk_adapter.9.mtk.so",
         "libneuronusdk_adapter.mtk.so" to "/system_ext/lib64/libneuronusdk_adapter.mtk.so",
         "libneuron_sys_util.mtk.so" to "/system_ext/lib64/libneuron_sys_util.mtk.so",
-        "libneuron_runtime.7.so" to "/vendor/lib64/mt6897/libneuron_runtime.7.so",
-        "libneuron_runtime.so" to "/vendor/lib64/mt6897/libneuron_runtime.so",
+        "libneuron_runtime.7.so" to "/vendor/lib64/libneuron_runtime.7.so",
+        "libneuron_runtime.so" to "/vendor/lib64/libneuron_runtime.so",
+        "libneuron_runtime.7.so (mt6897)" to "/vendor/lib64/mt6897/libneuron_runtime.7.so",
+        "libneuron_runtime.so (mt6897)" to "/vendor/lib64/mt6897/libneuron_runtime.so",
         "libneuron_adapter_mgvi.so" to "/vendor/lib64/libneuron_adapter_mgvi.so",
         "libneuron_wrapper.so" to "/vendor/lib64/libneuron_wrapper.so",
         "libneuron_platform.so" to "/vendor/lib64/libneuron_platform.so",
@@ -198,6 +200,19 @@ object MediaTekNpuProbe {
         NpuDispatchSource.BUNDLED_APK -> context.applicationInfo.nativeLibraryDir.orEmpty()
         NpuDispatchSource.LOCAL_TMP_STAGED -> STAGED_TMP_DIR
         NpuDispatchSource.APP_PRIVATE_COPY -> privateDispatchDir(context).absolutePath
+    }
+
+    /**
+     * Always prefers the bundled ARM64 compiler plugin inside `nativeLibraryDir` when present,
+     * avoiding the host-side x86_64 `libLiteRtCompilerPlugin_MediaTek.so` staged in `/data/local/tmp`.
+     */
+    fun resolveCompilerPluginDir(context: Context, source: NpuDispatchSource): String {
+        val nativeDir = context.applicationInfo.nativeLibraryDir.orEmpty()
+        val bundledCompiler = if (nativeDir.isNotBlank()) File(nativeDir, COMPILER_SO) else null
+        if (bundledCompiler != null && runCatching { bundledCompiler.isFile && bundledCompiler.length() > 0L }.getOrDefault(false)) {
+            return nativeDir
+        }
+        return resolveDispatchDir(context, source)
     }
 
     /**
@@ -264,8 +279,8 @@ object MediaTekNpuProbe {
         return NpuProbeReport(
             deviceSoc = soc,
             nativeLibraryDir = nativeDir,
-            bundledDispatchFound = bundledDispatchPresent || activeLibs.firstOrNull { it.name == DISPATCH_SO }?.present == true,
-            bundledCompilerFound = bundledCompilerPresent || activeLibs.firstOrNull { it.name == COMPILER_SO }?.present == true,
+            bundledDispatchFound = bundledDispatchPresent,
+            bundledCompilerFound = bundledCompilerPresent,
             systemLibraries = systemChecks,
             bundledLibraries = activeLibs,
             preferredAdapterPath = preferredAdapter,
@@ -572,13 +587,14 @@ object MediaTekNpuProbe {
             }
         }
 
+        val wxNote = "Note: Android 10+ W^X (SELinux) blocks dlopen() from writable filesDir; use Bundled APK (2.5.0) for executable dispatch."
         val detail = when {
-            copiedFromTmp > 0 -> "Copied $copiedFromTmp staged 2.4.1 .so file(s) from $STAGED_TMP_DIR into ${destDir.absolutePath}"
-            copiedFromBundled > 0 -> "SELinux blocked $STAGED_TMP_DIR; copied $copiedFromBundled bundled 2.5.0 .so file(s) into ${destDir.absolutePath}"
+            copiedFromTmp > 0 -> "Copied $copiedFromTmp staged 2.4.1 .so file(s) from $STAGED_TMP_DIR into ${destDir.absolutePath}. $wxNote"
+            copiedFromBundled > 0 -> "SELinux blocked $STAGED_TMP_DIR; copied $copiedFromBundled bundled 2.5.0 .so file(s) into ${destDir.absolutePath}. $wxNote"
             else -> "Failed to populate ${destDir.absolutePath}: ${errors.joinToString("; ")}"
         }
         val ok = copiedFromTmp > 0 || copiedFromBundled > 0
-        appendAbiLog("DispatchCopy", if (ok) "OK" else "WARN", detail)
+        appendAbiLog("DispatchCopy", if (ok) "WARN" else "WARN", detail)
         return ok to detail
     }
 
@@ -718,8 +734,8 @@ object MediaTekNpuProbe {
             else -> {
                 NpuModelCompatReport(
                     compat = NpuModelCompat.GENERIC_JIT_ONLY,
-                    summary = "Generic LLM bundle (Vision/Audio NPU offload available via sections)",
-                    detail = "Section 0 (Embedder) and Section 3 (LLM) run on CPU/GPU; enable Multimodal NPU Offload or test staged mt6897 .tflite Vision/Audio sections below."
+                    summary = "Generic LLM bundle (no AOT NPU bytecode in .litertlm)",
+                    detail = "Section 0 (Embedder) and Section 3 (LLM) run on CPU/GPU. Imported mt6897 .tflite sections below can be smoke-tested independently via LiteRT CompiledModel."
                 )
             }
         }

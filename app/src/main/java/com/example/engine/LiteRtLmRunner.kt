@@ -64,7 +64,8 @@ data class InferenceProgress(
     val generatedTokens: Int = 0,
     val loadTimeMs: Long? = null,
     val ttftMs: Long? = null,
-    val handoffMs: Long? = null
+    val handoffMs: Long? = null,
+    val liveDecodeTps: Double? = null
 )
 
 data class InferenceResult(
@@ -644,6 +645,10 @@ class LiteRtLmRunner(private val context: Context) {
                         )
                     } catch (e: Throwable) {
                         runCatching { engine.close() }
+                        val usesNpuInit = effectiveBackend == BackendMode.NPU || resolvedConfig.offloadVisionAudioToNpu
+                        if (usesNpuInit) {
+                            throw e
+                        }
                         throw IllegalStateException(
                             "Could not start audio encoder on this model file (${e.localizedMessage ?: "unsupported audio tower"})."
                         )
@@ -862,6 +867,7 @@ class LiteRtLmRunner(private val context: Context) {
         isRoleplayMode: Boolean = false,
         samplerOverride: HybridOptimizer.EffectiveRoleplaySampler? = null,
         ephemeralPrefix: String? = null,
+        ephemeralSuffix: String? = null,
         attachments: List<ChatAttachment> = emptyList(),
         maxOutputTokens: Int? = null,
         onUpdate: (ChatTurnUpdate) -> Unit
@@ -872,7 +878,8 @@ class LiteRtLmRunner(private val context: Context) {
                 isRoleplayMode = isRoleplayMode,
                 temperatureOverride = temperatureOverride,
                 topPOverride = topPOverride,
-                topKOverride = topKOverride
+                topKOverride = topKOverride,
+                latestUserMessage = prompt
             )
             val effTemp = samplerProfile.temperature
             val effTopP = samplerProfile.topP.toFloat()
@@ -913,7 +920,7 @@ class LiteRtLmRunner(private val context: Context) {
                     windowSize = samplerProfile.repPenaltyWindow
                 )
             }
-            val noRepeatNgramCfg = samplerProfile.noRepeatNgramSize?.let { ngram ->
+            val noRepeatNgramCfg = samplerProfile.noRepeatNgramSize?.takeIf { it > 0 }?.let { ngram ->
                 NoRepeatNgramConfig(
                     noRepeatNgramSize = ngram,
                     windowSize = samplerProfile.ngramWindow
@@ -959,6 +966,11 @@ class LiteRtLmRunner(private val context: Context) {
                         )
                     } catch (e: Throwable) {
                         runCatching { engine.close() }
+                        val usesNpuInit = effectiveBackend == BackendMode.NPU ||
+                            ((needVision || needAudio) && resolvedConfig.offloadVisionAudioToNpu)
+                        if (usesNpuInit) {
+                            throw e
+                        }
                         if (hasMediaNow) {
                             throw IllegalStateException(
                                 "This model file does not support the attached media (${e.localizedMessage ?: "missing multimodal encoder"})."
@@ -1009,6 +1021,10 @@ class LiteRtLmRunner(private val context: Context) {
                         else -> "Summarize the attached document."
                     }
                 })
+                if (!ephemeralSuffix.isNullOrBlank()) {
+                    append("\n\n")
+                    append(ephemeralSuffix.trim())
+                }
             }
             val trimmedCtx = HybridOptimizer.trimHistoryForContextBudget(
                 systemPrompt = systemInstruction,
@@ -2226,22 +2242,32 @@ class LiteRtLmRunner(private val context: Context) {
                         MediaTekNpuProbe.markNativeStep(context, "Session.runDecodeAsync(Backend.NPU)")
                     }
                     try {
+                        var lastEmitNs = 0L
                         session.runDecodeAsync().collect { chunk ->
                             currentCoroutineContext().ensureActive()
                             if (chunk.isNotEmpty()) {
-                                lastTokenNs = System.nanoTime()
+                                val nowNs = System.nanoTime()
+                                lastTokenNs = nowNs
                                 outputBuilder.append(chunk)
                                 chunkCount++
-                                onProgress(
-                                    InferenceProgress(
-                                        phase = SlotRunPhase.DECODING,
-                                        textSoFar = outputBuilder.toString(),
-                                        generatedTokens = estimateTokens(outputBuilder.toString()).coerceAtLeast(chunkCount),
-                                        loadTimeMs = wallLoadMs,
-                                        ttftMs = ttftSoFarMs,
-                                        handoffMs = handoffMs
+                                if (chunkCount == 1 || nowNs - lastEmitNs >= 50_000_000L) {
+                                    lastEmitNs = nowNs
+                                    val textSnap = outputBuilder.toString()
+                                    val estToks = estimateTokens(textSnap).coerceAtLeast(chunkCount)
+                                    val decodeSec = ((nowNs - prefillDoneNs).coerceAtLeast(1_000_000L)) / 1_000_000_000.0
+                                    val liveTps = if (chunkCount >= 2) (estToks / decodeSec).coerceAtLeast(0.1) else null
+                                    onProgress(
+                                        InferenceProgress(
+                                            phase = SlotRunPhase.DECODING,
+                                            textSoFar = textSnap,
+                                            generatedTokens = estToks,
+                                            loadTimeMs = wallLoadMs,
+                                            ttftMs = ttftSoFarMs,
+                                            handoffMs = handoffMs,
+                                            liveDecodeTps = liveTps
+                                        )
                                     )
-                                )
+                                }
                             }
                         }
                     } finally {
@@ -2276,28 +2302,35 @@ class LiteRtLmRunner(private val context: Context) {
                 )
 
                 engine.createConversation(conversationConfig).use { conversation ->
+                    var lastEmitNs = 0L
                     conversation.sendMessageAsync(prompt, thinkingConfig = thinkingCfg).collect { chunk ->
                         currentCoroutineContext().ensureActive()
                         val textChunk = chunk.toString()
                         if (textChunk.isNotEmpty()) {
                             val nowNs = System.nanoTime()
-                            if (firstTokenNs == null) {
-                                firstTokenNs = nowNs
-                            }
+                            val firstNs = firstTokenNs ?: nowNs.also { firstTokenNs = it }
                             lastTokenNs = nowNs
                             outputBuilder.append(textChunk)
                             chunkCount++
-                            val ttftMs = ((firstTokenNs ?: nowNs) - sendStartNs) / 1_000_000L
-                            onProgress(
-                                InferenceProgress(
-                                    phase = SlotRunPhase.DECODING,
-                                    textSoFar = outputBuilder.toString(),
-                                    generatedTokens = estimateTokens(outputBuilder.toString()).coerceAtLeast(chunkCount),
-                                    loadTimeMs = wallLoadMs,
-                                    ttftMs = ttftMs,
-                                    handoffMs = handoffMs
+                            if (chunkCount == 1 || nowNs - lastEmitNs >= 50_000_000L) {
+                                lastEmitNs = nowNs
+                                val ttftMs = (firstNs - sendStartNs) / 1_000_000L
+                                val textSnap = outputBuilder.toString()
+                                val estToks = estimateTokens(textSnap).coerceAtLeast(chunkCount)
+                                val decodeSec = ((nowNs - firstNs).coerceAtLeast(1_000_000L)) / 1_000_000_000.0
+                                val liveTps = if (chunkCount >= 2) (estToks / decodeSec).coerceAtLeast(0.1) else null
+                                onProgress(
+                                    InferenceProgress(
+                                        phase = SlotRunPhase.DECODING,
+                                        textSoFar = textSnap,
+                                        generatedTokens = estToks,
+                                        loadTimeMs = wallLoadMs,
+                                        ttftMs = ttftMs,
+                                        handoffMs = handoffMs,
+                                        liveDecodeTps = liveTps
+                                    )
                                 )
-                            )
+                            }
                         }
                     }
 

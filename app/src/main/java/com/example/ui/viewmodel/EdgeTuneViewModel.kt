@@ -49,6 +49,8 @@ import com.example.model.CallTurnBudget
 import com.example.model.CallVoiceSettings
 import com.example.model.CharacterCardCodec
 import com.example.model.ChatAttachment
+import com.example.model.ChatExportFormat
+import com.example.model.ChatHistoryExporter
 import com.example.model.ChatMessage
 import com.example.model.ChatRole
 import com.example.model.SwipeMetric
@@ -59,6 +61,7 @@ import com.example.model.GpuAutoTuneState
 import com.example.model.GpuTuneCandidate
 import com.example.model.GpuTuneStatus
 import com.example.model.HardwareSnapshot
+import com.example.model.LiveMonitorConfig
 import com.example.model.LocalServerConfig
 import com.example.model.LocalServerState
 import com.example.model.ModelDiagnostics
@@ -66,6 +69,7 @@ import com.example.model.ModelImportState
 import com.example.model.NpuDispatchSource
 import com.example.model.RaceSlotState
 import com.example.model.RecordBaselines
+import com.example.model.RoleplayBoostSettings
 import com.example.model.RoleplayBoostStyle
 import com.example.model.RooflineCalculator
 import com.example.model.RooflineReport
@@ -255,6 +259,18 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
 
     private val _chatFontSizeSp = MutableStateFlow(settingsStore.loadChatFontSizeSp())
     val chatFontSizeSp: StateFlow<Int> = _chatFontSizeSp.asStateFlow()
+
+    private val _liveMonitorConfig = MutableStateFlow(settingsStore.loadLiveMonitorConfig())
+    val liveMonitorConfig: StateFlow<LiveMonitorConfig> = _liveMonitorConfig.asStateFlow()
+
+    private val _arenaLiveStats = MutableStateFlow(LiveTokenStats())
+    val arenaLiveStats: StateFlow<LiveTokenStats> = _arenaLiveStats.asStateFlow()
+
+    fun updateLiveMonitorConfig(transform: (LiveMonitorConfig) -> LiveMonitorConfig) {
+        val next = transform(_liveMonitorConfig.value)
+        _liveMonitorConfig.value = next
+        settingsStore.saveLiveMonitorConfig(next)
+    }
 
     fun setChatFontSizeSp(fontSizeSp: Int) {
         val clamped = fontSizeSp.coerceIn(12, 24)
@@ -924,10 +940,22 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
         }
 
         _isRunning.value = true
+        _arenaLiveStats.value = LiveTokenStats(
+            promptTokens = AlternativeSwipeCodec.estimateTokens(prompt)
+        )
         activeInferenceJob = viewModelScope.launch {
             try {
                 for (mode in targets) {
                     refreshTelemetry()
+                    val promptEst = AlternativeSwipeCodec.estimateTokens(prompt)
+                    _arenaLiveStats.update {
+                        it.copy(
+                            liveDecodeTps = null,
+                            lastGeneratedTokens = 0,
+                            promptTokens = promptEst,
+                            achievedBandwidthGbps = null
+                        )
+                    }
                     try {
                         val result = runner.runSingleBackend(
                             modelPath = ready.localPath,
@@ -935,6 +963,13 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
                             prompt = prompt,
                             config = config
                         ) { progress ->
+                            val liveBw = progress.liveDecodeTps?.takeIf { it > 0.0 }?.let { tps ->
+                                BandwidthMetrics.analyze(
+                                    decodeTps = tps,
+                                    contextTokensUsed = promptEst + progress.generatedTokens,
+                                    config = config
+                                ).achievedGbps
+                            }
                             _raceSlots.update { current ->
                                 current.toMutableMap().apply {
                                     val prev = current[mode] ?: RaceSlotState(mode)
@@ -944,12 +979,22 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
                                             phase = progress.phase,
                                             streamedText = progress.textSoFar.ifEmpty { prev.streamedText },
                                             generatedTokens = progress.generatedTokens.coerceAtLeast(prev.generatedTokens),
+                                            liveDecodeTps = progress.liveDecodeTps ?: prev.liveDecodeTps,
+                                            achievedBandwidthGbps = liveBw ?: prev.achievedBandwidthGbps,
                                             loadTimeMs = progress.loadTimeMs ?: prev.loadTimeMs,
                                             ttftMs = progress.ttftMs ?: prev.ttftMs,
                                             handoffMs = progress.handoffMs ?: prev.handoffMs
                                         )
                                     )
                                 }
+                            }
+                            _arenaLiveStats.update { prev ->
+                                prev.copy(
+                                    liveDecodeTps = progress.liveDecodeTps ?: prev.liveDecodeTps,
+                                    lastGeneratedTokens = progress.generatedTokens.coerceAtLeast(prev.lastGeneratedTokens),
+                                    lastTtftMs = progress.ttftMs ?: prev.lastTtftMs,
+                                    achievedBandwidthGbps = liveBw ?: prev.achievedBandwidthGbps
+                                )
                             }
                         }
 
@@ -1064,20 +1109,17 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
         _preBandwidthBackup.value = null
     }
 
-    fun applyRoleplayBoostSettings(
-        enabled: Boolean,
-        style: RoleplayBoostStyle,
-        sceneGrounding: Boolean,
-        antiSlop: Boolean,
-        creativeSampler: Boolean
-    ) {
+    fun applyRoleplayBoostSettings(settings: RoleplayBoostSettings) {
         updateTuning { current ->
             current.copy(
-                rpBoostEnabled = enabled,
-                rpBoostStyle = style,
-                rpSceneGroundingEnabled = sceneGrounding,
-                rpAntiSlopEnabled = antiSlop,
-                rpCreativeSamplerEnabled = creativeSampler
+                rpBoostEnabled = settings.enabled,
+                rpBoostStyle = settings.style,
+                rpSceneGroundingEnabled = settings.sceneGrounding,
+                rpAntiSlopEnabled = settings.antiSlop,
+                rpCreativeSamplerEnabled = settings.creativeSampler,
+                rpInitiativeEnabled = settings.initiative,
+                rpNsfwEnabled = settings.nsfw,
+                rpDynamicEnabled = settings.dynamic
             )
         }
     }
@@ -2345,6 +2387,9 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
                 rpAntiSlopOverride = prev?.rpAntiSlopOverride,
                 rpCreativeSamplerOverride = prev?.rpCreativeSamplerOverride,
                 rpSceneGroundingOverride = prev?.rpSceneGroundingOverride,
+                rpInitiativeOverride = prev?.rpInitiativeOverride,
+                rpNsfwOverride = prev?.rpNsfwOverride,
+                rpDynamicOverride = prev?.rpDynamicOverride,
                 activeSessionId = prev?.activeSessionId,
                 enableFileSending = enableFileSending,
                 voicePresetId = prev?.voicePresetId,
@@ -2446,6 +2491,65 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun exportCharacterSessionToUri(
+        characterId: String,
+        sessionId: String,
+        format: ChatExportFormat,
+        uri: Uri,
+        onResult: (Result<Int>) -> Unit
+    ) {
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val card = repository.getCharacterById(characterId)
+                        ?: throw IllegalStateException("Character card not found.")
+                    val session = repository.getSessionById(sessionId)
+                    val messages = repository.getSessionMessages(characterId, sessionId)
+                    val payload = ChatHistoryExporter.encodeCharacterChat(
+                        character = card,
+                        session = session,
+                        messages = messages,
+                        userName = _userPersonaName.value,
+                        format = format
+                    )
+                    getApplication<Application>().contentResolver.openOutputStream(uri)?.use { os ->
+                        os.write(payload.toByteArray(Charsets.UTF_8))
+                        os.flush()
+                    } ?: throw IllegalStateException("Unable to open output file.")
+                    messages.count { !it.isError }
+                }
+            }
+            onResult(result)
+        }
+    }
+
+    fun exportAiSessionToUri(
+        sessionId: String,
+        format: ChatExportFormat,
+        uri: Uri,
+        onResult: (Result<Int>) -> Unit
+    ) {
+        viewModelScope.launch {
+            val result = withContext(Dispatchers.IO) {
+                runCatching {
+                    val session = repository.getAiChatSessionById(sessionId)
+                    val messages = repository.getAiChatMessages(sessionId)
+                    val payload = ChatHistoryExporter.encodeAiChat(
+                        session = session,
+                        messages = messages,
+                        format = format
+                    )
+                    getApplication<Application>().contentResolver.openOutputStream(uri)?.use { os ->
+                        os.write(payload.toByteArray(Charsets.UTF_8))
+                        os.flush()
+                    } ?: throw IllegalStateException("Unable to open output file.")
+                    messages.count { !it.isError }
+                }
+            }
+            onResult(result)
+        }
+    }
+
     fun resetCharacterChat(characterId: String) {
         if (_generatingCharacterId.value == characterId) {
             stopCharacterChat()
@@ -2472,20 +2576,19 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
 
     fun updateCharacterRoleplayBoost(
         characterId: String,
-        enabled: Boolean,
-        style: RoleplayBoostStyle,
-        sceneGrounding: Boolean,
-        antiSlop: Boolean,
-        creativeSampler: Boolean
+        settings: RoleplayBoostSettings
     ) {
         viewModelScope.launch {
             repository.updateCharacterRoleplayBoost(
                 characterId = characterId,
-                enabled = enabled,
-                style = style,
-                sceneGrounding = sceneGrounding,
-                antiSlop = antiSlop,
-                creativeSampler = creativeSampler
+                enabled = settings.enabled,
+                style = settings.style,
+                sceneGrounding = settings.sceneGrounding,
+                antiSlop = settings.antiSlop,
+                creativeSampler = settings.creativeSampler,
+                initiative = settings.initiative,
+                nsfw = settings.nsfw,
+                dynamic = settings.dynamic
             )
         }
     }
@@ -2498,7 +2601,10 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
                 style = null,
                 sceneGrounding = null,
                 antiSlop = null,
-                creativeSampler = null
+                creativeSampler = null,
+                initiative = null,
+                nsfw = null,
+                dynamic = null
             )
         }
     }
@@ -2619,7 +2725,10 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
                 rpBoostEnabled = resolvedRp.enabled,
                 rpBoostStyle = resolvedRp.style,
                 rpSceneGrounding = resolvedRp.sceneGrounding,
-                rpAntiSlop = resolvedRp.antiSlop
+                rpAntiSlop = resolvedRp.antiSlop,
+                rpInitiative = resolvedRp.initiative,
+                rpNsfw = resolvedRp.nsfw,
+                rpDynamic = resolvedRp.dynamic
             )
 
             streamIntoCharacterMessage(
@@ -2720,7 +2829,10 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
                 rpBoostEnabled = resolvedRp.enabled,
                 rpBoostStyle = resolvedRp.style,
                 rpSceneGrounding = resolvedRp.sceneGrounding,
-                rpAntiSlop = resolvedRp.antiSlop
+                rpAntiSlop = resolvedRp.antiSlop,
+                rpInitiative = resolvedRp.initiative,
+                rpNsfw = resolvedRp.nsfw,
+                rpDynamic = resolvedRp.dynamic
             )
 
             streamIntoCharacterMessage(
@@ -2791,7 +2903,10 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
                 rpBoostEnabled = resolvedRp.enabled,
                 rpBoostStyle = resolvedRp.style,
                 rpSceneGrounding = resolvedRp.sceneGrounding,
-                rpAntiSlop = resolvedRp.antiSlop
+                rpAntiSlop = resolvedRp.antiSlop,
+                rpInitiative = resolvedRp.initiative,
+                rpNsfw = resolvedRp.nsfw,
+                rpDynamic = resolvedRp.dynamic
             )
             val alts = lastAssistant.alternativesList
             val activeIdx = lastAssistant.safeActiveIndex
@@ -2829,7 +2944,24 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
         attachments: List<ChatAttachment> = emptyList()
     ) {
         val backend = _chatBackend.value
-        val config = resolveEffectiveRoleplayBoost(card, _tuningConfig.value).applyTo(_tuningConfig.value)
+        val resolvedRp = resolveEffectiveRoleplayBoost(card, _tuningConfig.value)
+        val config = resolvedRp.applyTo(_tuningConfig.value)
+        val depthZeroCue = if (basePrefixText.isEmpty()) {
+            CharacterCardCodec.buildDepthZeroCue(
+                charName = card.name,
+                userName = _userPersonaName.value,
+                rpBoostEnabled = resolvedRp.enabled,
+                rpBoostStyle = resolvedRp.style,
+                rpSceneGrounding = resolvedRp.sceneGrounding,
+                rpAntiSlop = resolvedRp.antiSlop,
+                rpInitiative = resolvedRp.initiative,
+                rpNsfw = resolvedRp.nsfw,
+                rpDynamic = resolvedRp.dynamic,
+                latestUserMessage = prompt
+            )
+        } else {
+            null
+        }
         val persistMutex = Mutex()
         var lastPersistNs = 0L
         var writeSeq = 0L
@@ -2899,6 +3031,7 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
                 topPOverride = card.topPOverride,
                 topKOverride = card.topKOverride,
                 isRoleplayMode = true,
+                ephemeralSuffix = depthZeroCue,
                 attachments = attachments
             ) { update ->
                 _characterChatLoadingEngine.value = update.isLoadingEngine
@@ -2979,6 +3112,12 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
     }
 
     private fun applyCompletedResult(mode: BackendMode, result: InferenceResult) {
+        val cfg = _tuningConfig.value
+        val bwGbps = BandwidthMetrics.analyze(
+            decodeTps = result.decodeTps,
+            contextTokensUsed = (result.prefillTokensActual ?: result.promptTokensEst) + result.generatedTokens,
+            config = cfg
+        ).achievedGbps
         _raceSlots.update { current ->
             current.toMutableMap().apply {
                 put(
@@ -2994,6 +3133,8 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
                         handoffMs = result.handoffMs,
                         generatedTokens = result.generatedTokens,
                         prefillTokensActual = result.prefillTokensActual,
+                        liveDecodeTps = result.decodeTps,
+                        achievedBandwidthGbps = bwGbps,
                         ramDeltaMb = result.ramDeltaMb,
                         tempStartC = result.tempStartC,
                         tempEndC = result.tempEndC,
@@ -3002,6 +3143,16 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
                     )
                 )
             }
+        }
+        _arenaLiveStats.update { prev ->
+            prev.copy(
+                liveDecodeTps = null,
+                lastDecodeTps = result.decodeTps,
+                lastGeneratedTokens = result.generatedTokens,
+                lastTtftMs = result.ttftMs,
+                promptTokens = result.prefillTokensActual ?: result.promptTokensEst,
+                achievedBandwidthGbps = bwGbps
+            )
         }
     }
 
@@ -3617,7 +3768,10 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
             rpBoostEnabled = resolvedRp.enabled,
             rpBoostStyle = resolvedRp.style,
             rpSceneGrounding = resolvedRp.sceneGrounding,
-            rpAntiSlop = resolvedRp.antiSlop
+            rpAntiSlop = resolvedRp.antiSlop,
+            rpInitiative = resolvedRp.initiative,
+            rpNsfw = resolvedRp.nsfw,
+            rpDynamic = resolvedRp.dynamic
         )
         val callAppendix = CallTurnBudget.buildCallSystemAppendix(
             isCharacterMode = true,
@@ -3625,11 +3779,23 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
             characterName = card.name
         )
         val sysPrompt = "$baseSysPrompt\n\n$callAppendix"
-        val effectiveConfig = _tuningConfig.value.copy(
+        val effectiveConfig = resolvedRp.applyTo(_tuningConfig.value).copy(
             enableThinking = false,
             temperature = (card.temperatureOverride ?: _tuningConfig.value.temperature).coerceIn(0f, 2f),
             topP = card.topPOverride ?: _tuningConfig.value.topP,
             topK = card.topKOverride ?: _tuningConfig.value.topK
+        )
+        val callDepthZeroCue = CharacterCardCodec.buildDepthZeroCue(
+            charName = card.name,
+            userName = _userPersonaName.value,
+            rpBoostEnabled = resolvedRp.enabled,
+            rpBoostStyle = resolvedRp.style,
+            rpSceneGrounding = resolvedRp.sceneGrounding,
+            rpAntiSlop = resolvedRp.antiSlop,
+            rpInitiative = resolvedRp.initiative,
+            rpNsfw = resolvedRp.nsfw,
+            rpDynamic = resolvedRp.dynamic,
+            latestUserMessage = userText
         )
 
         var prevLen = 0
@@ -3648,6 +3814,7 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
                 config = effectiveConfig,
                 ownerKey = "char_${characterId}_$sessionId",
                 systemInstruction = sysPrompt,
+                ephemeralSuffix = callDepthZeroCue,
                 initialHistory = priorHistory,
                 maxOutputTokens = maxOutputTokens
             ) { update ->

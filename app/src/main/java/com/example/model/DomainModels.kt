@@ -74,32 +74,64 @@ enum class RoleplayBoostStyle(
 ) {
     NATURAL(
         label = "Balanced RP",
-        tagline = "Organic voice, sensory detail & steady pacing",
+        tagline = "Organic voice, sensory detail & steady momentum",
         targetTempFloor = 0.85f,
-        targetTopK = 48,
+        targetTopK = 44,
         targetTopP = 0.93f,
-        repPenalty = 1.07f,
-        ngramSize = 4
+        repPenalty = 1.05f,
+        ngramSize = 0
     ),
     VIVID(
         label = "Vivid Novel",
-        tagline = "Richer prose, subtext & expressive imagery",
-        targetTempFloor = 0.92f,
-        targetTopK = 56,
+        tagline = "Rich tactile prose, deep subtext & vivid heat",
+        targetTempFloor = 0.90f,
+        targetTopK = 52,
         targetTopP = 0.95f,
-        repPenalty = 1.08f,
-        ngramSize = 4
+        repPenalty = 1.06f,
+        ngramSize = 0
     ),
     PUNCHY(
         label = "Punchy & Sharp",
-        tagline = "Snappy dialogue, crisp action & zero fluff",
+        tagline = "Snappy dialogue, kinetic action & zero fluff",
         targetTempFloor = 0.82f,
         targetTopK = 40,
         targetTopP = 0.91f,
-        repPenalty = 1.06f,
-        ngramSize = 4
+        repPenalty = 1.05f,
+        ngramSize = 0
+    ),
+    DYNAMIC(
+        label = "Dynamic",
+        tagline = "Adapts intensity, pacing & sampler per beat",
+        targetTempFloor = 0.86f,
+        targetTopK = 46,
+        targetTopP = 0.93f,
+        repPenalty = 1.05f,
+        ngramSize = 0
     )
 }
+
+data class RoleplayBoostSettings(
+    val enabled: Boolean = false,
+    val style: RoleplayBoostStyle = RoleplayBoostStyle.NATURAL,
+    val antiSlop: Boolean = true,
+    val creativeSampler: Boolean = true,
+    val sceneGrounding: Boolean = true,
+    val initiative: Boolean = false,
+    val nsfw: Boolean = false,
+    val dynamic: Boolean = false
+)
+
+data class LiveMonitorConfig(
+    val visible: Boolean = true,
+    val showTps: Boolean = true,
+    val showTokenCount: Boolean = true,
+    val showTtft: Boolean = true,
+    val showBandwidth: Boolean = true,
+    val showKvCloneBadge: Boolean = true,
+    val showShiftBadge: Boolean = true,
+    val showContextCounter: Boolean = true,
+    val showContextBar: Boolean = true
+)
 
 enum class AppThemeMode(val label: String) {
     SYSTEM("System"),
@@ -144,7 +176,7 @@ enum class NpuDispatchSource(
     ),
     APP_PRIVATE_COPY(
         label = "App Private Copy",
-        subtitle = "Copied into app filesDir/npu_dispatch/"
+        subtitle = "Copied to filesDir/npu_dispatch/ (Android 10+ W^X blocks dlopen from writable data)"
     )
 }
 
@@ -185,7 +217,10 @@ data class TuningConfig(
     val rpBoostStyle: RoleplayBoostStyle = RoleplayBoostStyle.NATURAL,
     val rpAntiSlopEnabled: Boolean = true,
     val rpCreativeSamplerEnabled: Boolean = true,
-    val rpSceneGroundingEnabled: Boolean = true
+    val rpSceneGroundingEnabled: Boolean = true,
+    val rpInitiativeEnabled: Boolean = false,
+    val rpNsfwEnabled: Boolean = false,
+    val rpDynamicEnabled: Boolean = false
 )
 
 data class BackendEstimate(
@@ -263,6 +298,8 @@ data class RaceSlotState(
     val handoffMs: Long? = null,
     val generatedTokens: Int = 0,
     val prefillTokensActual: Int? = null,
+    val liveDecodeTps: Double? = null,
+    val achievedBandwidthGbps: Double? = null,
     val ramDeltaMb: Long? = null,
     val tempStartC: Float? = null,
     val tempEndC: Float? = null,

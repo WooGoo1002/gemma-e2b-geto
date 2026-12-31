@@ -91,7 +91,7 @@ class LocalServerService : Service() {
                     "Local API Host",
                     NotificationManager.IMPORTANCE_LOW
                 ).apply {
-                    description = "Keeps the local llama.cpp-compatible HTTP endpoint alive for ChatterUI."
+                    description = "Keeps the local OpenAI-compatible HTTP endpoint alive."
                     setShowBadge(false)
                 }
                 nm?.createNotificationChannel(channel)
@@ -123,7 +123,7 @@ class LocalServerService : Service() {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setSmallIcon(R.mipmap.ic_launcher)
             .setContentTitle("Agnite RT • llama.cpp API Host")
-            .setContentText("Listening on 127.0.0.1:$port/v1 (ChatterUI ready)")
+            .setContentText("Listening on 127.0.0.1:$port/v1")
             .setOngoing(true)
             .setOnlyAlertOnce(true)
             .setContentIntent(openPending)

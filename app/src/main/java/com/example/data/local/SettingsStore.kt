@@ -6,6 +6,7 @@ import com.example.model.AppColorTheme
 import com.example.model.AppThemeMode
 import com.example.model.BackendMode
 import com.example.model.EngineActivationType
+import com.example.model.LiveMonitorConfig
 import com.example.model.LocalServerConfig
 import com.example.model.NpuDispatchSource
 import com.example.model.RoleplayBoostStyle
@@ -87,7 +88,10 @@ class SettingsStore(context: Context) {
             rpBoostStyle = rpStyle,
             rpAntiSlopEnabled = prefs.getBoolean(KEY_RP_ANTI_SLOP, defaults.rpAntiSlopEnabled),
             rpCreativeSamplerEnabled = prefs.getBoolean(KEY_RP_CREATIVE_SAMPLER, defaults.rpCreativeSamplerEnabled),
-            rpSceneGroundingEnabled = prefs.getBoolean(KEY_RP_SCENE_GROUNDING, defaults.rpSceneGroundingEnabled)
+            rpSceneGroundingEnabled = prefs.getBoolean(KEY_RP_SCENE_GROUNDING, defaults.rpSceneGroundingEnabled),
+            rpInitiativeEnabled = prefs.getBoolean(KEY_RP_INITIATIVE, defaults.rpInitiativeEnabled),
+            rpNsfwEnabled = prefs.getBoolean(KEY_RP_NSFW, defaults.rpNsfwEnabled),
+            rpDynamicEnabled = prefs.getBoolean(KEY_RP_DYNAMIC, defaults.rpDynamicEnabled)
         )
     }
 
@@ -130,6 +134,9 @@ class SettingsStore(context: Context) {
             .putBoolean(KEY_RP_ANTI_SLOP, cfg.rpAntiSlopEnabled)
             .putBoolean(KEY_RP_CREATIVE_SAMPLER, cfg.rpCreativeSamplerEnabled)
             .putBoolean(KEY_RP_SCENE_GROUNDING, cfg.rpSceneGroundingEnabled)
+            .putBoolean(KEY_RP_INITIATIVE, cfg.rpInitiativeEnabled)
+            .putBoolean(KEY_RP_NSFW, cfg.rpNsfwEnabled)
+            .putBoolean(KEY_RP_DYNAMIC, cfg.rpDynamicEnabled)
             .apply()
     }
 
@@ -344,6 +351,35 @@ class SettingsStore(context: Context) {
         prefs.edit().putBoolean(KEY_CALL_SHOW_CAPTIONS, show).apply()
     }
 
+    fun loadLiveMonitorConfig(): LiveMonitorConfig {
+        val d = LiveMonitorConfig()
+        return LiveMonitorConfig(
+            visible = prefs.getBoolean(KEY_LIVE_MONITOR_VISIBLE, d.visible),
+            showTps = prefs.getBoolean(KEY_LIVE_MONITOR_TPS, d.showTps),
+            showTokenCount = prefs.getBoolean(KEY_LIVE_MONITOR_TOKENS, d.showTokenCount),
+            showTtft = prefs.getBoolean(KEY_LIVE_MONITOR_TTFT, d.showTtft),
+            showBandwidth = prefs.getBoolean(KEY_LIVE_MONITOR_BANDWIDTH, d.showBandwidth),
+            showKvCloneBadge = prefs.getBoolean(KEY_LIVE_MONITOR_KV_CLONE, d.showKvCloneBadge),
+            showShiftBadge = prefs.getBoolean(KEY_LIVE_MONITOR_SHIFT, d.showShiftBadge),
+            showContextCounter = prefs.getBoolean(KEY_LIVE_MONITOR_CTX_COUNTER, d.showContextCounter),
+            showContextBar = prefs.getBoolean(KEY_LIVE_MONITOR_CTX_BAR, d.showContextBar)
+        )
+    }
+
+    fun saveLiveMonitorConfig(cfg: LiveMonitorConfig) {
+        prefs.edit()
+            .putBoolean(KEY_LIVE_MONITOR_VISIBLE, cfg.visible)
+            .putBoolean(KEY_LIVE_MONITOR_TPS, cfg.showTps)
+            .putBoolean(KEY_LIVE_MONITOR_TOKENS, cfg.showTokenCount)
+            .putBoolean(KEY_LIVE_MONITOR_TTFT, cfg.showTtft)
+            .putBoolean(KEY_LIVE_MONITOR_BANDWIDTH, cfg.showBandwidth)
+            .putBoolean(KEY_LIVE_MONITOR_KV_CLONE, cfg.showKvCloneBadge)
+            .putBoolean(KEY_LIVE_MONITOR_SHIFT, cfg.showShiftBadge)
+            .putBoolean(KEY_LIVE_MONITOR_CTX_COUNTER, cfg.showContextCounter)
+            .putBoolean(KEY_LIVE_MONITOR_CTX_BAR, cfg.showContextBar)
+            .apply()
+    }
+
     companion object {
         const val PREFS_NAME = "edgetune_settings_v1"
 
@@ -384,6 +420,19 @@ class SettingsStore(context: Context) {
         private const val KEY_RP_ANTI_SLOP = "tuning_rp_anti_slop"
         private const val KEY_RP_CREATIVE_SAMPLER = "tuning_rp_creative_sampler"
         private const val KEY_RP_SCENE_GROUNDING = "tuning_rp_scene_grounding"
+        private const val KEY_RP_INITIATIVE = "tuning_rp_initiative"
+        private const val KEY_RP_NSFW = "tuning_rp_nsfw"
+        private const val KEY_RP_DYNAMIC = "tuning_rp_dynamic"
+
+        private const val KEY_LIVE_MONITOR_VISIBLE = "live_monitor_visible"
+        private const val KEY_LIVE_MONITOR_TPS = "live_monitor_show_tps"
+        private const val KEY_LIVE_MONITOR_TOKENS = "live_monitor_show_tokens"
+        private const val KEY_LIVE_MONITOR_TTFT = "live_monitor_show_ttft"
+        private const val KEY_LIVE_MONITOR_BANDWIDTH = "live_monitor_show_bandwidth"
+        private const val KEY_LIVE_MONITOR_KV_CLONE = "live_monitor_show_kv_clone"
+        private const val KEY_LIVE_MONITOR_SHIFT = "live_monitor_show_shift"
+        private const val KEY_LIVE_MONITOR_CTX_COUNTER = "live_monitor_show_ctx_counter"
+        private const val KEY_LIVE_MONITOR_CTX_BAR = "live_monitor_show_ctx_bar"
 
         private const val KEY_SERVER_PORT = "server_port"
         private const val KEY_SERVER_BIND_MODE = "server_bind_mode"

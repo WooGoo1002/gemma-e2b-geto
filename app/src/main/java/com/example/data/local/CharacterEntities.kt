@@ -34,6 +34,9 @@ data class CharacterCardEntity(
     val rpAntiSlopOverride: Boolean? = null,
     val rpCreativeSamplerOverride: Boolean? = null,
     val rpSceneGroundingOverride: Boolean? = null,
+    val rpInitiativeOverride: Boolean? = null,
+    val rpNsfwOverride: Boolean? = null,
+    val rpDynamicOverride: Boolean? = null,
     val activeSessionId: String? = null,
     val enableFileSending: Boolean = false,
     val voicePresetId: String? = null,
@@ -53,7 +56,10 @@ data class CharacterCardEntity(
             rpBoostStyleOverride != null ||
             rpAntiSlopOverride != null ||
             rpCreativeSamplerOverride != null ||
-            rpSceneGroundingOverride != null
+            rpSceneGroundingOverride != null ||
+            rpInitiativeOverride != null ||
+            rpNsfwOverride != null ||
+            rpDynamicOverride != null
 }
 
 data class ResolvedRoleplayBoost(
@@ -62,6 +68,9 @@ data class ResolvedRoleplayBoost(
     val sceneGrounding: Boolean,
     val antiSlop: Boolean,
     val creativeSampler: Boolean,
+    val initiative: Boolean = false,
+    val nsfw: Boolean = false,
+    val dynamic: Boolean = false,
     val isCustomForCard: Boolean
 ) {
     fun applyTo(globalConfig: TuningConfig): TuningConfig = globalConfig.copy(
@@ -69,7 +78,10 @@ data class ResolvedRoleplayBoost(
         rpBoostStyle = style,
         rpSceneGroundingEnabled = sceneGrounding,
         rpAntiSlopEnabled = antiSlop,
-        rpCreativeSamplerEnabled = creativeSampler
+        rpCreativeSamplerEnabled = creativeSampler,
+        rpInitiativeEnabled = initiative,
+        rpNsfwEnabled = nsfw,
+        rpDynamicEnabled = dynamic
     )
 }
 
@@ -84,6 +96,9 @@ fun resolveEffectiveRoleplayBoost(
             sceneGrounding = globalConfig.rpSceneGroundingEnabled,
             antiSlop = globalConfig.rpAntiSlopEnabled,
             creativeSampler = globalConfig.rpCreativeSamplerEnabled,
+            initiative = globalConfig.rpInitiativeEnabled,
+            nsfw = globalConfig.rpNsfwEnabled,
+            dynamic = globalConfig.rpDynamicEnabled,
             isCustomForCard = false
         )
     }
@@ -96,6 +111,9 @@ fun resolveEffectiveRoleplayBoost(
         sceneGrounding = card.rpSceneGroundingOverride ?: globalConfig.rpSceneGroundingEnabled,
         antiSlop = card.rpAntiSlopOverride ?: globalConfig.rpAntiSlopEnabled,
         creativeSampler = card.rpCreativeSamplerOverride ?: globalConfig.rpCreativeSamplerEnabled,
+        initiative = card.rpInitiativeOverride ?: globalConfig.rpInitiativeEnabled,
+        nsfw = card.rpNsfwOverride ?: globalConfig.rpNsfwEnabled,
+        dynamic = card.rpDynamicOverride ?: globalConfig.rpDynamicEnabled,
         isCustomForCard = true
     )
 }

@@ -38,16 +38,19 @@ object NpuSectionRunner {
         }
 
         val dispatchDir = MediaTekNpuProbe.resolveDispatchDir(context, dispatchSource)
+        val compilerPluginDir = MediaTekNpuProbe.resolveCompilerPluginDir(context, dispatchSource)
         MediaTekNpuProbe.appendAbiLog(
             section.role.sectionLabel,
             "INFO",
-            "Initializing LiteRT Environment dispatchDir=$dispatchDir file=${section.role.expectedFileName}"
+            "Initializing LiteRT Environment dispatchDir=$dispatchDir compilerDir=$compilerPluginDir file=${section.role.expectedFileName}"
         )
 
         val optionsMap = buildMap {
             if (dispatchDir.isNotBlank()) {
                 put(Environment.Option.DispatchLibraryDir, dispatchDir)
-                put(Environment.Option.CompilerPluginLibraryDir, dispatchDir)
+            }
+            if (compilerPluginDir.isNotBlank()) {
+                put(Environment.Option.CompilerPluginLibraryDir, compilerPluginDir)
             }
         }
 
@@ -109,7 +112,7 @@ object NpuSectionRunner {
                         MediaTekNpuProbe.appendAbiLog(
                             section.role.sectionLabel,
                             "OK",
-                            "Run OK in ${String.format("%.2f", inferMs)} ms (compile ${compileMs} ms) • fullyAcc=$fullyAcc nonCpuAcc=$nonCpuFullyAcc"
+                            "Smoke test (zeroed input) OK in ${String.format("%.2f", inferMs)} ms (compile ${compileMs} ms) • fullyAcc=$fullyAcc nonCpuAcc=$nonCpuFullyAcc"
                         )
                         section.copy(
                             isTesting = false,

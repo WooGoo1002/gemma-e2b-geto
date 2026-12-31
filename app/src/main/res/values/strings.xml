@@ -113,5 +113,7 @@
     <string name="btn_clear_attachments">Clear Media</string>
     <string name="btn_delete_all_models">Delete All Models</string>
     <string name="arena_clean_storage_cta">Clean Bloat Now</string>
+    <string name="cd_customize_live_monitor">Customize live monitor metrics</string>
+    <string name="live_monitor_settings_title">Live Monitor Display</string>
     <string name="error_generic_model">Failed to load or run the model file.</string>
 </resources>

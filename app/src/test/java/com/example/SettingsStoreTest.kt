@@ -73,9 +73,25 @@ class SettingsStoreTest {
             rpBoostStyle = RoleplayBoostStyle.VIVID,
             rpAntiSlopEnabled = false,
             rpCreativeSamplerEnabled = false,
-            rpSceneGroundingEnabled = false
+            rpSceneGroundingEnabled = false,
+            rpInitiativeEnabled = true,
+            rpNsfwEnabled = true,
+            rpDynamicEnabled = true
         )
         writer.saveTuningConfig(customTuning)
+
+        val customMonitor = com.example.model.LiveMonitorConfig(
+            visible = false,
+            showTps = true,
+            showTokenCount = false,
+            showTtft = true,
+            showBandwidth = false,
+            showKvCloneBadge = false,
+            showShiftBadge = true,
+            showContextCounter = false,
+            showContextBar = true
+        )
+        writer.saveLiveMonitorConfig(customMonitor)
 
         val customServer = LocalServerConfig(
             port = 11434,
@@ -101,6 +117,7 @@ class SettingsStoreTest {
         // Fresh SettingsStore instance simulating app restart / APK update
         val reader = SettingsStore(ctx)
         assertEquals(customTuning, reader.loadTuningConfig())
+        assertEquals(customMonitor, reader.loadLiveMonitorConfig())
         assertEquals(customServer, reader.loadServerConfig())
         assertEquals(BackendMode.HYBRID, reader.loadChatBackend())
         assertEquals("Maya", reader.loadUserPersonaName())

@@ -16,6 +16,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -27,6 +28,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.CallSplit
@@ -36,9 +38,11 @@ import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Bookmark
 import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.Check
+import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.RecordVoiceOver
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.Download
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.FastForward
 import androidx.compose.material.icons.rounded.FolderOpen
@@ -71,6 +75,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.OutlinedTextFieldDefaults
 import androidx.compose.material3.SmallFloatingActionButton
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.minimumInteractiveComponentSize
@@ -99,7 +104,9 @@ import com.example.data.local.resolveEffectiveRoleplayBoost
 import com.example.model.AlternativeSwipeCodec
 import com.example.model.BackendMode
 import com.example.model.CharacterCardCodec
+import com.example.model.LiveMonitorConfig
 import com.example.model.ModelImportState
+import com.example.model.RoleplayBoostSettings
 import com.example.model.RoleplayBoostStyle
 import com.example.model.TuningConfig
 import com.example.ui.components.CharacterAvatar
@@ -107,6 +114,7 @@ import com.example.ui.components.CharacterBioDialog
 import com.example.ui.components.ChatMemoryDialog
 import com.example.ui.components.ContextShiftDialog
 import com.example.ui.components.GenerationSettingsDialog
+import com.example.ui.components.LiveMonitorSettingsDialog
 import com.example.ui.components.RoleplayBoostDialog
 import com.example.ui.components.RoleplayFormattedText
 import com.example.ui.components.SwipeAlternativeArrows
@@ -148,6 +156,7 @@ fun CharacterChatScreen(
     isEnginePreloading: Boolean = false,
     onBack: () -> Unit,
     onOpenHistory: () -> Unit,
+    onExportConversation: () -> Unit = {},
     onNewChatThread: () -> Unit,
     onDraftChange: (String) -> Unit,
     onBackendChange: (BackendMode) -> Unit,
@@ -171,9 +180,9 @@ fun CharacterChatScreen(
     onToggleThinking: (Boolean) -> Unit = {},
     chatFontSizeSp: Int = 16,
     onUpdateContextShift: (Boolean, Boolean, Int) -> Unit = { _, _, _ -> },
-    onUpdateCharacterRoleplayBoost: (Boolean, RoleplayBoostStyle, Boolean, Boolean, Boolean) -> Unit = { _, _, _, _, _ -> },
+    onUpdateCharacterRoleplayBoost: (RoleplayBoostSettings) -> Unit = {},
     onResetCharacterRoleplayBoost: () -> Unit = {},
-    onSaveGlobalRoleplayBoost: (Boolean, RoleplayBoostStyle, Boolean, Boolean, Boolean) -> Unit = { _, _, _, _, _ -> },
+    onSaveGlobalRoleplayBoost: (RoleplayBoostSettings) -> Unit = {},
     onOpenOtherSettings: () -> Unit = {},
     pendingAttachments: List<ChatAttachment> = emptyList(),
     imageMaxEdgePx: Int = 768,
@@ -186,6 +195,8 @@ fun CharacterChatScreen(
     onRemovePendingAttachment: (String) -> Unit = {},
     onStartCall: () -> Unit = {},
     onOpenVoiceTuning: () -> Unit = {},
+    liveMonitorConfig: LiveMonitorConfig = LiveMonitorConfig(),
+    onUpdateLiveMonitorConfig: ((LiveMonitorConfig) -> LiveMonitorConfig) -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     BackHandler(onBack = onBack)
@@ -221,7 +232,10 @@ fun CharacterChatScreen(
     var showGenSettingsDialog by remember { mutableStateOf(false) }
     var showContextShiftDialog by remember { mutableStateOf(false) }
     var showRoleplayBoostDialog by remember { mutableStateOf(false) }
+    var showMonitorSettings by remember { mutableStateOf(false) }
+    var showMoreOptionsDialog by remember { mutableStateOf(false) }
     var menuExpanded by remember { mutableStateOf(false) }
+    var menuShowBackends by remember { mutableStateOf(false) }
     var confirmReset by remember { mutableStateOf(false) }
     var rewindTarget by remember { mutableStateOf<CharacterMessageEntity?>(null) }
     var editingMessage by remember { mutableStateOf<CharacterMessageEntity?>(null) }
@@ -246,7 +260,10 @@ fun CharacterChatScreen(
                 rpBoostEnabled = effectiveRpBoost.enabled,
                 rpBoostStyle = effectiveRpBoost.style,
                 rpSceneGrounding = effectiveRpBoost.sceneGrounding,
-                rpAntiSlop = effectiveRpBoost.antiSlop
+                rpAntiSlop = effectiveRpBoost.antiSlop,
+                rpInitiative = effectiveRpBoost.initiative,
+                rpNsfw = effectiveRpBoost.nsfw,
+                rpDynamic = effectiveRpBoost.dynamic
             )
         )
         val msgToks = messages.sumOf { it.tokenCount ?: AlternativeSwipeCodec.estimateTokens(it.content) }
@@ -414,223 +431,142 @@ fun CharacterChatScreen(
                     }
 
                     IconButton(
-                        onClick = { menuExpanded = true },
+                        onClick = {
+                            menuShowBackends = false
+                            menuExpanded = true
+                        },
                         modifier = Modifier.testTag("character_chat_menu")
                     ) {
                         Icon(Icons.Rounded.MoreVert, contentDescription = "Character chat options")
                     }
                     DropdownMenu(
                         expanded = menuExpanded,
-                        onDismissRequest = { menuExpanded = false }
+                        onDismissRequest = {
+                            menuExpanded = false
+                            menuShowBackends = false
+                        }
                     ) {
-                        DropdownMenuItem(
-                            text = { Text("Chat History ($sessionCount)") },
-                            leadingIcon = { Icon(Icons.Rounded.History, contentDescription = null) },
-                            onClick = {
-                                menuExpanded = false
-                                onOpenHistory()
-                            }
-                        )
-                        DropdownMenuItem(
-                            text = { Text("New Chat Thread") },
-                            leadingIcon = { Icon(Icons.Rounded.AddComment, contentDescription = null) },
-                            onClick = {
-                                menuExpanded = false
-                                onNewChatThread()
-                            }
-                        )
-                        HorizontalDivider()
-                        DropdownMenuItem(
-                            text = {
-                                Text(
-                                    when {
-                                        pinnedCount > 0 -> "Chat Memory ($pinnedCount pinned)"
-                                        hasMemory -> "Chat Memory (Active)"
-                                        else -> "Chat Memory"
-                                    }
-                                )
-                            },
-                            leadingIcon = { Icon(Icons.Rounded.Bookmark, contentDescription = null) },
-                            onClick = {
-                                menuExpanded = false
-                                showMemoryDialog = true
-                            },
-                            modifier = Modifier.testTag("char_menu_memory")
-                        )
-                        DropdownMenuItem(
-                            text = { Text("Persona ($userPersonaName)") },
-                            leadingIcon = { Icon(Icons.Rounded.Person, contentDescription = null) },
-                            onClick = {
-                                menuExpanded = false
-                                showPersonaDialog = true
-                            },
-                            modifier = Modifier.testTag("char_menu_persona")
-                        )
-                        HorizontalDivider()
-                        BackendMode.entries.forEach { mode ->
-                            val isSelected = selectedBackend == mode
-                            val label = when (mode) {
-                                BackendMode.CPU -> "Backend: CPU ${tuningConfig.cpuThreads}T"
-                                BackendMode.GPU -> "Backend: GPU"
-                                BackendMode.HYBRID -> "Backend: Hybrid"
-                                BackendMode.NPU -> "Backend: NPU 780"
-                            }
+                        if (menuShowBackends) {
                             DropdownMenuItem(
-                                text = { Text(label) },
+                                text = { Text("Back") },
                                 leadingIcon = {
-                                    if (isSelected) {
-                                        Icon(
-                                            imageVector = Icons.Rounded.Check,
-                                            contentDescription = "Selected backend",
-                                            tint = colorScheme.primary
-                                        )
-                                    } else {
-                                        Spacer(modifier = Modifier.size(24.dp))
-                                    }
+                                    Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = null)
                                 },
-                                onClick = {
-                                    menuExpanded = false
-                                    onBackendChange(mode)
-                                },
-                                modifier = Modifier.testTag("char_menu_backend_${mode.name.lowercase()}")
+                                onClick = { menuShowBackends = false }
                             )
-                        }
-                        DropdownMenuItem(
-                            text = { Text(if (tuningConfig.enableThinking) "Thinking: ON" else "Thinking: Off (Fast)") },
-                            leadingIcon = {
-                                Icon(
-                                    imageVector = Icons.Rounded.Psychology,
-                                    contentDescription = null,
-                                    tint = if (tuningConfig.enableThinking) colorScheme.primary else colorScheme.onSurfaceVariant
+                            HorizontalDivider()
+                            BackendMode.entries.forEach { mode ->
+                                val isSelected = selectedBackend == mode
+                                val label = when (mode) {
+                                    BackendMode.CPU -> "CPU ${tuningConfig.cpuThreads}T"
+                                    BackendMode.GPU -> "GPU"
+                                    BackendMode.HYBRID -> "Hybrid"
+                                    BackendMode.NPU -> "NPU 780"
+                                }
+                                DropdownMenuItem(
+                                    text = { Text(label) },
+                                    leadingIcon = {
+                                        if (isSelected) {
+                                            Icon(
+                                                imageVector = Icons.Rounded.Check,
+                                                contentDescription = "Selected backend",
+                                                tint = colorScheme.primary
+                                            )
+                                        } else {
+                                            Spacer(modifier = Modifier.size(24.dp))
+                                        }
+                                    },
+                                    onClick = {
+                                        menuExpanded = false
+                                        menuShowBackends = false
+                                        onBackendChange(mode)
+                                    },
+                                    modifier = Modifier.testTag("char_menu_backend_${mode.name.lowercase()}")
                                 )
-                            },
-                            onClick = {
-                                menuExpanded = false
-                                onToggleThinking(!tuningConfig.enableThinking)
-                            },
-                            modifier = Modifier.testTag("char_menu_thinking")
-                        )
-                        if (!modelReady) {
+                            }
+                        } else {
                             DropdownMenuItem(
-                                text = { Text("Load Model (.litertlm)") },
-                                leadingIcon = { Icon(Icons.Rounded.FolderOpen, contentDescription = null) },
+                                text = { Text("New Chat Thread") },
+                                leadingIcon = { Icon(Icons.Rounded.AddComment, contentDescription = null) },
                                 onClick = {
                                     menuExpanded = false
-                                    onPickModel()
+                                    onNewChatThread()
+                                }
+                            )
+                            DropdownMenuItem(
+                                text = {
+                                    Text(
+                                        when {
+                                            pinnedCount > 0 -> "Memory ($pinnedCount pinned)"
+                                            hasMemory -> "Memory (Active)"
+                                            else -> "Memory"
+                                        }
+                                    )
                                 },
-                                modifier = Modifier.testTag("char_menu_load_model")
+                                leadingIcon = { Icon(Icons.Rounded.Bookmark, contentDescription = null) },
+                                onClick = {
+                                    menuExpanded = false
+                                    showMemoryDialog = true
+                                },
+                                modifier = Modifier.testTag("char_menu_memory")
+                            )
+                            DropdownMenuItem(
+                                text = { Text("Persona ($userPersonaName)") },
+                                leadingIcon = { Icon(Icons.Rounded.Person, contentDescription = null) },
+                                onClick = {
+                                    menuExpanded = false
+                                    showPersonaDialog = true
+                                },
+                                modifier = Modifier.testTag("char_menu_persona")
+                            )
+                            HorizontalDivider()
+                            val activeBackendLabel = when (selectedBackend) {
+                                BackendMode.CPU -> "CPU ${tuningConfig.cpuThreads}T"
+                                BackendMode.GPU -> "GPU"
+                                BackendMode.HYBRID -> "Hybrid"
+                                BackendMode.NPU -> "NPU 780"
+                            }
+                            DropdownMenuItem(
+                                text = { Text("Backend: $activeBackendLabel") },
+                                leadingIcon = { Icon(Icons.Rounded.Tune, contentDescription = null) },
+                                trailingIcon = { Icon(Icons.Rounded.ChevronRight, contentDescription = null) },
+                                onClick = { menuShowBackends = true },
+                                modifier = Modifier.testTag("char_menu_backend_picker")
+                            )
+                            DropdownMenuItem(
+                                text = { Text(if (tuningConfig.enableThinking) "Thinking: ON" else "Thinking: Off") },
+                                leadingIcon = {
+                                    Icon(
+                                        imageVector = Icons.Rounded.Psychology,
+                                        contentDescription = null,
+                                        tint = if (tuningConfig.enableThinking) colorScheme.primary else colorScheme.onSurfaceVariant
+                                    )
+                                },
+                                onClick = {
+                                    menuExpanded = false
+                                    onToggleThinking(!tuningConfig.enableThinking)
+                                },
+                                modifier = Modifier.testTag("char_menu_thinking")
+                            )
+                            DropdownMenuItem(
+                                text = { Text("More Options…") },
+                                leadingIcon = { Icon(Icons.Rounded.Settings, contentDescription = null) },
+                                onClick = {
+                                    menuExpanded = false
+                                    showMoreOptionsDialog = true
+                                },
+                                modifier = Modifier.testTag("char_menu_more_options")
+                            )
+                            HorizontalDivider()
+                            DropdownMenuItem(
+                                text = { Text("Restart Current Chat", color = colorScheme.error) },
+                                leadingIcon = { Icon(Icons.Rounded.RestartAlt, contentDescription = null, tint = colorScheme.error) },
+                                onClick = {
+                                    menuExpanded = false
+                                    confirmReset = true
+                                }
                             )
                         }
-                        HorizontalDivider()
-                        DropdownMenuItem(
-                            text = {
-                                val scopeTag = if (effectiveRpBoost.isCustomForCard) "Card" else "Default"
-                                Text(
-                                    if (effectiveRpBoost.enabled) "Roleplay Boost (On • ${effectiveRpBoost.style.label} • $scopeTag)"
-                                    else "Roleplay Boost (Off • $scopeTag)"
-                                )
-                            },
-                            leadingIcon = {
-                                Icon(
-                                    Icons.Rounded.AutoAwesome,
-                                    contentDescription = null,
-                                    tint = if (effectiveRpBoost.enabled) colorScheme.primary else colorScheme.onSurfaceVariant
-                                )
-                            },
-                            onClick = {
-                                menuExpanded = false
-                                showRoleplayBoostDialog = true
-                            },
-                            modifier = Modifier.testTag("char_menu_rp_boost")
-                        )
-                        DropdownMenuItem(
-                            text = {
-                                Text(
-                                    if (character.enableFileSending) "File Sending: ON"
-                                    else "File Sending: Off"
-                                )
-                            },
-                            leadingIcon = {
-                                Icon(
-                                    imageVector = Icons.Rounded.AttachFile,
-                                    contentDescription = null,
-                                    tint = if (character.enableFileSending) colorScheme.primary else colorScheme.onSurfaceVariant
-                                )
-                            },
-                            onClick = {
-                                menuExpanded = false
-                                onToggleFileSending(!character.enableFileSending)
-                            },
-                            modifier = Modifier.testTag("char_menu_file_sending")
-                        )
-                        DropdownMenuItem(
-                            text = {
-                                val presetLabel = com.example.model.CallVoicePreset.fromId(character.voicePresetId)?.label ?: "Nova"
-                                Text("Call Voice ($presetLabel)")
-                            },
-                            leadingIcon = { Icon(Icons.Rounded.RecordVoiceOver, contentDescription = null) },
-                            onClick = {
-                                menuExpanded = false
-                                onOpenVoiceTuning()
-                            },
-                            modifier = Modifier.testTag("char_menu_voice")
-                        )
-                        DropdownMenuItem(
-                            text = { Text("Other Settings & Info") },
-                            leadingIcon = { Icon(Icons.Rounded.Settings, contentDescription = null) },
-                            onClick = {
-                                menuExpanded = false
-                                onOpenOtherSettings()
-                            },
-                            modifier = Modifier.testTag("char_menu_other_settings")
-                        )
-                        DropdownMenuItem(
-                            text = {
-                                Text(
-                                    if (tuningConfig.smartContextTrim) "Context Shift (On • ${tuningConfig.contextShiftDiscardPct}%)"
-                                    else "Context Shift (Off)"
-                                )
-                            },
-                            leadingIcon = { Icon(Icons.Rounded.SwapHoriz, contentDescription = null) },
-                            onClick = {
-                                menuExpanded = false
-                                showContextShiftDialog = true
-                            },
-                            modifier = Modifier.testTag("char_menu_context_shift")
-                        )
-                        DropdownMenuItem(
-                            text = { Text("Generation Settings") },
-                            leadingIcon = { Icon(Icons.Rounded.Tune, contentDescription = null) },
-                            onClick = {
-                                menuExpanded = false
-                                showGenSettingsDialog = true
-                            }
-                        )
-                        DropdownMenuItem(
-                            text = { Text("Character Bio") },
-                            leadingIcon = { Icon(Icons.Rounded.Info, contentDescription = null) },
-                            onClick = {
-                                menuExpanded = false
-                                showBioDialog = true
-                            }
-                        )
-                        DropdownMenuItem(
-                            text = { Text("Edit Character Card") },
-                            leadingIcon = { Icon(Icons.Rounded.Edit, contentDescription = null) },
-                            onClick = {
-                                menuExpanded = false
-                                onEditCard()
-                            }
-                        )
-                        HorizontalDivider()
-                        DropdownMenuItem(
-                            text = { Text("Restart Current Chat", color = colorScheme.error) },
-                            leadingIcon = { Icon(Icons.Rounded.RestartAlt, contentDescription = null, tint = colorScheme.error) },
-                            onClick = {
-                                menuExpanded = false
-                                confirmReset = true
-                            }
-                        )
                     }
                 }
 
@@ -646,6 +582,8 @@ fun CharacterChatScreen(
                     shiftedTurnCount = liveTokenStats.shiftedTurnCount,
                     achievedBandwidthGbps = liveTokenStats.achievedBandwidthGbps,
                     didCloneCheckpoint = liveTokenStats.didCloneCheckpoint,
+                    monitorConfig = liveMonitorConfig,
+                    onCustomizeClick = { showMonitorSettings = true },
                     testTag = "character_token_monitor",
                     modifier = Modifier.padding(horizontal = 4.dp)
                 )
@@ -925,6 +863,14 @@ fun CharacterChatScreen(
         )
     }
 
+    if (showMonitorSettings) {
+        LiveMonitorSettingsDialog(
+            config = liveMonitorConfig,
+            onUpdate = onUpdateLiveMonitorConfig,
+            onDismiss = { showMonitorSettings = false }
+        )
+    }
+
     if (showContextShiftDialog) {
         ContextShiftDialog(
             tuningConfig = tuningConfig,
@@ -933,6 +879,176 @@ fun CharacterChatScreen(
             didReuseAnchor = liveTokenStats.didReuseShiftAnchor,
             onDismiss = { showContextShiftDialog = false },
             onSave = onUpdateContextShift
+        )
+    }
+
+    if (showMoreOptionsDialog) {
+        val voiceLabel = com.example.model.CallVoicePreset.fromId(character.voicePresetId)?.label ?: "Nova"
+        val scopeTag = if (effectiveRpBoost.isCustomForCard) "Card" else "Default"
+        val rpSubtitle = if (effectiveRpBoost.enabled) {
+            "On • ${effectiveRpBoost.style.label} • $scopeTag"
+        } else {
+            "Off • $scopeTag"
+        }
+        AlertDialog(
+            onDismissRequest = { showMoreOptionsDialog = false },
+            title = { Text("Character Options") },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(max = 420.dp)
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Text(
+                        text = "CHARACTER",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colorScheme.primary,
+                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp)
+                    )
+                    CompactOptionRow(
+                        icon = Icons.Rounded.Info,
+                        title = "Character Bio",
+                        onClick = {
+                            showMoreOptionsDialog = false
+                            showBioDialog = true
+                        }
+                    )
+                    CompactOptionRow(
+                        icon = Icons.Rounded.Edit,
+                        title = "Edit Character Card",
+                        onClick = {
+                            showMoreOptionsDialog = false
+                            onEditCard()
+                        }
+                    )
+                    CompactOptionRow(
+                        icon = Icons.Rounded.History,
+                        title = "Chat History",
+                        subtitle = "$sessionCount thread(s)",
+                        onClick = {
+                            showMoreOptionsDialog = false
+                            onOpenHistory()
+                        }
+                    )
+                    CompactOptionRow(
+                        icon = Icons.Rounded.Download,
+                        title = "Export Conversation",
+                        subtitle = "JSONL or plain text",
+                        enabled = messages.isNotEmpty(),
+                        onClick = {
+                            showMoreOptionsDialog = false
+                            onExportConversation()
+                        },
+                        testTag = "char_menu_export_chat"
+                    )
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp))
+                    Text(
+                        text = "ROLEPLAY & MEDIA",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colorScheme.primary,
+                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp)
+                    )
+                    CompactOptionRow(
+                        icon = Icons.Rounded.AutoAwesome,
+                        title = "Roleplay Boost",
+                        subtitle = rpSubtitle,
+                        iconTint = if (effectiveRpBoost.enabled) colorScheme.primary else colorScheme.onSurfaceVariant,
+                        onClick = {
+                            showMoreOptionsDialog = false
+                            showRoleplayBoostDialog = true
+                        },
+                        testTag = "char_menu_rp_boost"
+                    )
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .clickable { onToggleFileSending(!character.enableFileSending) }
+                            .padding(horizontal = 4.dp, vertical = 6.dp)
+                            .testTag("char_menu_file_sending"),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.AttachFile,
+                            contentDescription = null,
+                            tint = if (character.enableFileSending) colorScheme.primary else colorScheme.onSurfaceVariant,
+                            modifier = Modifier.size(20.dp)
+                        )
+                        Text(
+                            text = "File Sending",
+                            style = MaterialTheme.typography.bodyMedium,
+                            modifier = Modifier.weight(1f)
+                        )
+                        Switch(
+                            checked = character.enableFileSending,
+                            onCheckedChange = onToggleFileSending
+                        )
+                    }
+                    CompactOptionRow(
+                        icon = Icons.Rounded.RecordVoiceOver,
+                        title = "Call Voice",
+                        subtitle = voiceLabel,
+                        onClick = {
+                            showMoreOptionsDialog = false
+                            onOpenVoiceTuning()
+                        },
+                        testTag = "char_menu_voice"
+                    )
+                    HorizontalDivider(modifier = Modifier.padding(vertical = 6.dp))
+                    Text(
+                        text = "ENGINE & SETTINGS",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = colorScheme.primary,
+                        modifier = Modifier.padding(horizontal = 4.dp, vertical = 4.dp)
+                    )
+                    if (!modelReady) {
+                        CompactOptionRow(
+                            icon = Icons.Rounded.FolderOpen,
+                            title = "Load Model (.litertlm)",
+                            onClick = {
+                                showMoreOptionsDialog = false
+                                onPickModel()
+                            },
+                            testTag = "char_menu_load_model"
+                        )
+                    }
+                    CompactOptionRow(
+                        icon = Icons.Rounded.SwapHoriz,
+                        title = "Context Shift",
+                        subtitle = if (tuningConfig.smartContextTrim) "On • ${tuningConfig.contextShiftDiscardPct}%" else "Off",
+                        onClick = {
+                            showMoreOptionsDialog = false
+                            showContextShiftDialog = true
+                        },
+                        testTag = "char_menu_context_shift"
+                    )
+                    CompactOptionRow(
+                        icon = Icons.Rounded.Tune,
+                        title = "Generation Settings",
+                        onClick = {
+                            showMoreOptionsDialog = false
+                            showGenSettingsDialog = true
+                        }
+                    )
+                    CompactOptionRow(
+                        icon = Icons.Rounded.Settings,
+                        title = "Other Settings & Info",
+                        onClick = {
+                            showMoreOptionsDialog = false
+                            onOpenOtherSettings()
+                        },
+                        testTag = "char_menu_other_settings"
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showMoreOptionsDialog = false }) {
+                    Text("Done")
+                }
+            }
         )
     }
 
@@ -1012,6 +1128,58 @@ fun CharacterChatScreen(
                     Text(stringResource(R.string.btn_cancel))
                 }
             }
+        )
+    }
+}
+
+@Composable
+private fun CompactOptionRow(
+    icon: androidx.compose.ui.graphics.vector.ImageVector,
+    title: String,
+    subtitle: String? = null,
+    iconTint: androidx.compose.ui.graphics.Color = MaterialTheme.colorScheme.onSurfaceVariant,
+    enabled: Boolean = true,
+    testTag: String? = null,
+    onClick: () -> Unit
+) {
+    val contentAlpha = if (enabled) 1f else 0.4f
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .heightIn(min = 48.dp)
+            .clickable(enabled = enabled, onClick = onClick)
+            .padding(horizontal = 4.dp, vertical = 6.dp)
+            .let { if (testTag != null) it.testTag(testTag) else it },
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(12.dp)
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = iconTint.copy(alpha = iconTint.alpha * contentAlpha),
+            modifier = Modifier.size(20.dp)
+        )
+        Column(modifier = Modifier.weight(1f)) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurface.copy(alpha = contentAlpha)
+            )
+            if (subtitle != null) {
+                Text(
+                    text = subtitle,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = contentAlpha),
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+        Icon(
+            imageVector = Icons.Rounded.ChevronRight,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.6f * contentAlpha),
+            modifier = Modifier.size(18.dp)
         )
     }
 }

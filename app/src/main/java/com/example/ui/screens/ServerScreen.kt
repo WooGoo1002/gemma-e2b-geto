@@ -29,7 +29,6 @@ import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.FilterChip
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -137,7 +136,7 @@ fun ServerScreen(
                             color = colorScheme.onSurface
                         )
                         Text(
-                            text = "Optional LAN/loopback OpenAI-style endpoint (experimental llama.cpp spoof)",
+                            text = "Optional LAN/loopback OpenAI-compatible HTTP endpoint",
                             style = MaterialTheme.typography.bodySmall,
                             color = colorScheme.onSurfaceVariant
                         )
@@ -173,7 +172,7 @@ fun ServerScreen(
                                 color = colorScheme.onErrorContainer
                             )
                             Text(
-                                text = "ChatterUI requests will return HTTP 503 until Gemma 4 E2B is loaded.",
+                                text = "API requests will return HTTP 503 until a model is loaded.",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = colorScheme.onErrorContainer
                             )
@@ -302,7 +301,7 @@ fun ServerScreen(
             }
         }
 
-        // ChatterUI Ready URLs & Instructions
+        // OpenAI & Local Endpoints
         item {
             Surface(
                 shape = MaterialTheme.shapes.large,
@@ -315,7 +314,7 @@ fun ServerScreen(
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Text(
-                        text = "ChatterUI & OpenAI Endpoints",
+                        text = "OpenAI & Local Endpoints",
                         style = MaterialTheme.typography.titleMedium,
                         color = colorScheme.onSurface
                     )
@@ -363,44 +362,6 @@ fun ServerScreen(
                         testTag = "copy_model_id"
                     )
 
-                    HorizontalDivider(color = colorScheme.outlineVariant)
-
-                    Surface(
-                        shape = MaterialTheme.shapes.medium,
-                        color = colorScheme.surfaceContainer,
-                        modifier = Modifier.fillMaxWidth()
-                    ) {
-                        Column(
-                            modifier = Modifier.padding(12.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Text(
-                                text = "ChatterUI Connection Recipe",
-                                style = MaterialTheme.typography.titleSmall,
-                                color = colorScheme.primary
-                            )
-                            Text(
-                                text = "1. In ChatterUI -> API -> Remote Mode, pick Chat Completions (OpenAI) and paste $openAiBaseUrl.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = colorScheme.onSurface
-                            )
-                            Text(
-                                text = "2. Or pick Text Completions / llama.cpp and paste $llamaCppBaseUrl (routes /health, /props, /slots, /tokenize, and /completion are spoofed).",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = colorScheme.onSurface
-                            )
-                            Text(
-                                text = "3. API Key: enter llamacpp (or anything when blank below). Enable Streaming — SSE sends : ping heartbeats during model warmup so React Native won't time out.",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = colorScheme.onSurface
-                            )
-                            Text(
-                                text = "4. Tap Fetch Models or set Model = $advertisedModel (Accept Any Model ID is ON by default).",
-                                style = MaterialTheme.typography.bodySmall,
-                                color = colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
                 }
             }
         }
@@ -574,7 +535,7 @@ fun ServerScreen(
                                 color = colorScheme.onSurface
                             )
                             Text(
-                                text = "Routes requests cleanly even if ChatterUI passes an old cached model name",
+                                text = "Routes requests cleanly even if a client passes a cached model name",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = colorScheme.onSurfaceVariant
                             )
@@ -618,7 +579,7 @@ fun ServerScreen(
                         value = serverConfig.apiKey,
                         onValueChange = { txt -> onUpdateConfig { it.copy(apiKey = txt) } },
                         label = { Text("Optional API Key (blank = accept any)") },
-                        placeholder = { Text("Leave blank for zero-friction ChatterUI") },
+                        placeholder = { Text("Leave blank to accept any client") },
                         singleLine = true,
                         modifier = Modifier
                             .fillMaxWidth()
@@ -662,7 +623,7 @@ fun ServerScreen(
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Text(
-                        text = "No HTTP traffic recorded yet. Start the host and point ChatterUI at $openAiBaseUrl.",
+                        text = "No HTTP traffic recorded yet. Start the host and point a client at $openAiBaseUrl.",
                         style = MaterialTheme.typography.bodySmall,
                         color = colorScheme.onSurfaceVariant,
                         modifier = Modifier.padding(14.dp)

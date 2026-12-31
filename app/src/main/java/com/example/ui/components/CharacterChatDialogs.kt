@@ -874,20 +874,8 @@ fun RoleplayBoostDialog(
     isCustomForCard: Boolean = false,
     onDismiss: () -> Unit,
     onUseGlobalDefault: (() -> Unit)? = null,
-    onSaveAsGlobalDefault: ((
-        enabled: Boolean,
-        style: RoleplayBoostStyle,
-        sceneGrounding: Boolean,
-        antiSlop: Boolean,
-        creativeSampler: Boolean
-    ) -> Unit)? = null,
-    onSave: (
-        enabled: Boolean,
-        style: RoleplayBoostStyle,
-        sceneGrounding: Boolean,
-        antiSlop: Boolean,
-        creativeSampler: Boolean
-    ) -> Unit
+    onSaveAsGlobalDefault: ((com.example.model.RoleplayBoostSettings) -> Unit)? = null,
+    onSave: (com.example.model.RoleplayBoostSettings) -> Unit
 ) {
     var enabled by remember(tuningConfig.rpBoostEnabled) { mutableStateOf(tuningConfig.rpBoostEnabled) }
     var style by remember(tuningConfig.rpBoostStyle) { mutableStateOf(tuningConfig.rpBoostStyle) }
@@ -898,6 +886,26 @@ fun RoleplayBoostDialog(
     var creativeSampler by remember(tuningConfig.rpCreativeSamplerEnabled) {
         mutableStateOf(tuningConfig.rpCreativeSamplerEnabled)
     }
+    var initiative by remember(tuningConfig.rpInitiativeEnabled) {
+        mutableStateOf(tuningConfig.rpInitiativeEnabled)
+    }
+    var nsfw by remember(tuningConfig.rpNsfwEnabled) {
+        mutableStateOf(tuningConfig.rpNsfwEnabled)
+    }
+    var dynamic by remember(tuningConfig.rpDynamicEnabled) {
+        mutableStateOf(tuningConfig.rpDynamicEnabled)
+    }
+
+    val currentSettings = com.example.model.RoleplayBoostSettings(
+        enabled = enabled,
+        style = style,
+        antiSlop = antiSlop,
+        creativeSampler = creativeSampler,
+        sceneGrounding = sceneGrounding,
+        initiative = initiative,
+        nsfw = nsfw,
+        dynamic = dynamic
+    )
 
     val colorScheme = MaterialTheme.colorScheme
     val previewConfig = tuningConfig.copy(
@@ -905,7 +913,10 @@ fun RoleplayBoostDialog(
         rpBoostStyle = style,
         rpSceneGroundingEnabled = sceneGrounding,
         rpAntiSlopEnabled = antiSlop,
-        rpCreativeSamplerEnabled = creativeSampler
+        rpCreativeSamplerEnabled = creativeSampler,
+        rpInitiativeEnabled = initiative,
+        rpNsfwEnabled = nsfw,
+        rpDynamicEnabled = dynamic
     )
     val previewSampler = HybridOptimizer.resolveChatSampler(
         config = previewConfig,
@@ -1021,6 +1032,69 @@ fun RoleplayBoostDialog(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
+                        Text("High Initiative", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            text = "Character actively leads, makes choices, asks hooks & moves the plot forward",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = initiative,
+                        enabled = enabled,
+                        onCheckedChange = { initiative = it },
+                        modifier = Modifier.testTag("rp_boost_initiative_switch")
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Mature / NSFW Writing", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            text = "Direct consenting adult fiction & sensory detail without fade-to-black or lectures",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = nsfw,
+                        enabled = enabled,
+                        onCheckedChange = { nsfw = it },
+                        modifier = Modifier.testTag("rp_boost_nsfw_switch")
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Dynamic Pacing & Tone", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            text = "Auto-tunes temp, Top-K & reply intensity per turn to mirror your energy",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = dynamic || style == RoleplayBoostStyle.DYNAMIC,
+                        enabled = enabled && style != RoleplayBoostStyle.DYNAMIC,
+                        onCheckedChange = { dynamic = it },
+                        modifier = Modifier.testTag("rp_boost_dynamic_switch")
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
                         Text("Scene Logic & Anti-Godmod", style = MaterialTheme.typography.titleSmall)
                         Text(
                             text = "Tracks objects, spatial continuity, subtext & stops speaking for {{user}}",
@@ -1099,6 +1173,9 @@ fun RoleplayBoostDialog(
                                 previewSampler.noRepeatNgramSize?.let {
                                     append(" • ${it}-gram")
                                 }
+                                if (dynamic || style == RoleplayBoostStyle.DYNAMIC) {
+                                    append(" • Dynamic")
+                                }
                             },
                             style = MonoMetricSmall,
                             color = colorScheme.primary
@@ -1114,7 +1191,7 @@ fun RoleplayBoostDialog(
                 if (!characterName.isNullOrBlank() && onSaveAsGlobalDefault != null) {
                     TextButton(
                         onClick = {
-                            onSaveAsGlobalDefault(enabled, style, sceneGrounding, antiSlop, creativeSampler)
+                            onSaveAsGlobalDefault(currentSettings)
                             onDismiss()
                         },
                         modifier = Modifier.testTag("rp_boost_save_global_button")
@@ -1127,7 +1204,7 @@ fun RoleplayBoostDialog(
         confirmButton = {
             TextButton(
                 onClick = {
-                    onSave(enabled, style, sceneGrounding, antiSlop, creativeSampler)
+                    onSave(currentSettings)
                     onDismiss()
                 },
                 modifier = Modifier.testTag("rp_boost_apply_button")

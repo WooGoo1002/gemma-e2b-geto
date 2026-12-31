@@ -155,7 +155,7 @@ fun NpuSectionsPanel(
                         color = colorScheme.onSurface
                     )
                     Text(
-                        text = "Routes visionBackend & audioBackend (.litertlm) to Backend.NPU while Section 0 (Embedder) & Section 3 (LLM) stay on CPU/GPU.",
+                        text = "Sets visionBackend & audioBackend = Backend.NPU on the loaded .litertlm model (does not inject standalone .tflite files). Section 0/3 stay on CPU/GPU.",
                         style = MaterialTheme.typography.bodySmall,
                         color = colorScheme.onSurfaceVariant
                     )
@@ -190,7 +190,7 @@ fun NpuSectionsPanel(
                             color = colorScheme.onSurface
                         )
                         Text(
-                            text = "Scans files/npu_sections & /data/local/tmp/gemma4_mt6897",
+                            text = "Smoke-tests standalone .tflite files (zeroed input) from files/npu_sections & /data/local/tmp/gemma4_mt6897.",
                             style = MaterialTheme.typography.bodySmall,
                             color = colorScheme.onSurfaceVariant
                         )
