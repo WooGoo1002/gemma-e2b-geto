@@ -21,7 +21,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.Assessment
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Edit
@@ -230,8 +230,8 @@ fun CharactersScreen(
                                         }
                                     )
                                     DropdownMenuItem(
-                                        text = { Text("Telemetry") },
-                                        leadingIcon = { Icon(Icons.Rounded.Assessment, contentDescription = null) },
+                                        text = { Text("Other Settings & Info") },
+                                        leadingIcon = { Icon(Icons.Rounded.Settings, contentDescription = null) },
                                         onClick = {
                                             toolsMenuExpanded = false
                                             onOpenTelemetry()

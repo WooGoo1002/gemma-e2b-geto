@@ -7,6 +7,7 @@ object ScriptGenerator {
             BackendMode.CPU -> "Backend.CPU(numOfThreads = ${config.cpuThreads})"
             BackendMode.GPU -> "Backend.GPU()"
             BackendMode.HYBRID -> "Backend.GPU() // Prefill stage, then swap to Backend.CPU(numOfThreads = ${config.cpuThreads})"
+            BackendMode.NPU -> "Backend.NPU(nativeLibraryDir = context.applicationInfo.nativeLibraryDir)"
         }
         val cacheExpr = if (config.enableDiskCache) "context.cacheDir.absolutePath" else "\":nocache\""
         val actExpr = when (config.activationType) {

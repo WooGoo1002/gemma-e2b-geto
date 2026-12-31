@@ -13,9 +13,11 @@ import androidx.sqlite.db.SupportSQLiteDatabase
         TuningPreset::class,
         CharacterCardEntity::class,
         CharacterChatSessionEntity::class,
-        CharacterMessageEntity::class
+        CharacterMessageEntity::class,
+        AiChatSessionEntity::class,
+        AiChatMessageEntity::class
     ],
-    version = 3,
+    version = 7,
     exportSchema = false
 )
 abstract class EdgeTuneDatabase : RoomDatabase() {
@@ -131,6 +133,78 @@ abstract class EdgeTuneDatabase : RoomDatabase() {
             }
         }
 
+        val MIGRATION_3_4 = object : Migration(3, 4) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `character_cards` ADD COLUMN `rpBoostEnabledOverride` INTEGER")
+                db.execSQL("ALTER TABLE `character_cards` ADD COLUMN `rpBoostStyleOverride` TEXT")
+                db.execSQL("ALTER TABLE `character_cards` ADD COLUMN `rpAntiSlopOverride` INTEGER")
+                db.execSQL("ALTER TABLE `character_cards` ADD COLUMN `rpCreativeSamplerOverride` INTEGER")
+                db.execSQL("ALTER TABLE `character_cards` ADD COLUMN `rpSceneGroundingOverride` INTEGER")
+
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `ai_chat_sessions` (
+                        `id` TEXT NOT NULL,
+                        `title` TEXT NOT NULL,
+                        `createdAtMs` INTEGER NOT NULL,
+                        `updatedAtMs` INTEGER NOT NULL,
+                        PRIMARY KEY(`id`)
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `ai_chat_messages` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `sessionId` TEXT NOT NULL,
+                        `role` TEXT NOT NULL,
+                        `content` TEXT NOT NULL,
+                        `createdAtMs` INTEGER NOT NULL,
+                        `backendMode` TEXT,
+                        `decodeTps` REAL,
+                        `prefillTps` REAL,
+                        `ttftMs` INTEGER,
+                        `tokenCount` INTEGER,
+                        `isError` INTEGER NOT NULL,
+                        `alternativesJson` TEXT NOT NULL,
+                        `activeAlternativeIndex` INTEGER NOT NULL,
+                        `alternativesMetaJson` TEXT NOT NULL,
+                        `sourcesJson` TEXT NOT NULL,
+                        FOREIGN KEY(`sessionId`) REFERENCES `ai_chat_sessions`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL(
+                    "CREATE INDEX IF NOT EXISTS `index_ai_chat_messages_sessionId` ON `ai_chat_messages` (`sessionId`)"
+                )
+            }
+        }
+
+        val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `ai_chat_messages` ADD COLUMN `thinkingText` TEXT")
+                db.execSQL("ALTER TABLE `character_messages` ADD COLUMN `thinkingText` TEXT")
+            }
+        }
+
+        val MIGRATION_5_6 = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `ai_chat_messages` ADD COLUMN `attachmentsJson` TEXT NOT NULL DEFAULT '[]'")
+                db.execSQL("ALTER TABLE `character_messages` ADD COLUMN `attachmentsJson` TEXT NOT NULL DEFAULT '[]'")
+                db.execSQL("ALTER TABLE `character_cards` ADD COLUMN `enableFileSending` INTEGER NOT NULL DEFAULT 0")
+            }
+        }
+
+        val MIGRATION_6_7 = object : Migration(6, 7) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE `character_cards` ADD COLUMN `voicePresetId` TEXT")
+                db.execSQL("ALTER TABLE `character_cards` ADD COLUMN `voicePitchOverride` REAL")
+                db.execSQL("ALTER TABLE `character_cards` ADD COLUMN `voiceRateOverride` REAL")
+                db.execSQL("ALTER TABLE `character_cards` ADD COLUMN `voiceNameOverride` TEXT")
+                db.execSQL("ALTER TABLE `character_cards` ADD COLUMN `callSkipActions` INTEGER NOT NULL DEFAULT 1")
+            }
+        }
+
         @Volatile
         private var INSTANCE: EdgeTuneDatabase? = null
 
@@ -141,7 +215,7 @@ abstract class EdgeTuneDatabase : RoomDatabase() {
                     EdgeTuneDatabase::class.java,
                     "edgetune_g4.db"
                 )
-                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3)
+                    .addMigrations(MIGRATION_1_2, MIGRATION_2_3, MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6, MIGRATION_6_7)
                     .build()
                     .also { INSTANCE = it }
             }

@@ -46,8 +46,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.data.local.CharacterCardEntity
+import com.example.engine.HybridOptimizer
 import com.example.model.AlternativeSwipeCodec
 import com.example.model.BackendMode
+import com.example.model.RoleplayBoostStyle
 import com.example.model.TuningConfig
 import com.example.ui.theme.MonoMetricSmall
 import java.util.Locale
@@ -405,7 +407,10 @@ fun GenerationSettingsDialog(
     onToggleThinking: (Boolean) -> Unit,
     onOpenTempSlider: () -> Unit,
     onOpenFontSize: (() -> Unit)? = null,
-    onOpenContextShift: (() -> Unit)? = null
+    onOpenContextShift: (() -> Unit)? = null,
+    onOpenRoleplayBoost: (() -> Unit)? = null,
+    rpBoostLabel: String? = null,
+    rpBoostActive: Boolean = false
 ) {
     AlertDialog(
         onDismissRequest = onDismiss,
@@ -536,6 +541,55 @@ fun GenerationSettingsDialog(
                                     },
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            Text(
+                                text = "Tune ›",
+                                style = MonoMetricSmall,
+                                color = MaterialTheme.colorScheme.primary
+                            )
+                        }
+                    }
+                }
+                if (onOpenRoleplayBoost != null) {
+                    val active = if (rpBoostLabel != null) rpBoostActive else tuningConfig.rpBoostEnabled
+                    val subtitle = rpBoostLabel ?: if (tuningConfig.rpBoostEnabled) {
+                        "On • ${tuningConfig.rpBoostStyle.label} • Layers onto card prompt"
+                    } else {
+                        "Off • Uses raw card prompt & sampler"
+                    }
+                    Surface(
+                        shape = MaterialTheme.shapes.medium,
+                        color = if (active) {
+                            MaterialTheme.colorScheme.secondaryContainer
+                        } else {
+                            MaterialTheme.colorScheme.surfaceContainerHighest
+                        },
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .clickable {
+                                onDismiss()
+                                onOpenRoleplayBoost()
+                            }
+                            .testTag("gen_settings_rp_boost")
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 12.dp, vertical = 10.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text("Roleplay Boost (Gemma 4 E2B)", style = MaterialTheme.typography.labelLarge)
+                                Text(
+                                    text = subtitle,
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = if (active) {
+                                        MaterialTheme.colorScheme.onSecondaryContainer
+                                    } else {
+                                        MaterialTheme.colorScheme.onSurfaceVariant
+                                    }
                                 )
                             }
                             Text(
@@ -796,6 +850,289 @@ fun ContextShiftDialog(
                 modifier = Modifier.testTag("context_shift_apply_button")
             ) {
                 Text(stringResource(R.string.btn_apply))
+            }
+        },
+        dismissButton = {
+            TextButton(onClick = onDismiss) {
+                Text(stringResource(R.string.btn_cancel))
+            }
+        }
+    )
+}
+
+/**
+ * Community roleplay enhancer for small 2B-4B models (Gemma 4 E2B): layers scene intelligence,
+ * anti-slop phrasing, native repetition-penalty + 4-gram loop blocking, and creative sampling on
+ * top of each card's existing system prompt without replacing it.
+ */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+fun RoleplayBoostDialog(
+    tuningConfig: TuningConfig,
+    cardTempOverride: Float? = null,
+    characterName: String? = null,
+    isCustomForCard: Boolean = false,
+    onDismiss: () -> Unit,
+    onUseGlobalDefault: (() -> Unit)? = null,
+    onSaveAsGlobalDefault: ((
+        enabled: Boolean,
+        style: RoleplayBoostStyle,
+        sceneGrounding: Boolean,
+        antiSlop: Boolean,
+        creativeSampler: Boolean
+    ) -> Unit)? = null,
+    onSave: (
+        enabled: Boolean,
+        style: RoleplayBoostStyle,
+        sceneGrounding: Boolean,
+        antiSlop: Boolean,
+        creativeSampler: Boolean
+    ) -> Unit
+) {
+    var enabled by remember(tuningConfig.rpBoostEnabled) { mutableStateOf(tuningConfig.rpBoostEnabled) }
+    var style by remember(tuningConfig.rpBoostStyle) { mutableStateOf(tuningConfig.rpBoostStyle) }
+    var sceneGrounding by remember(tuningConfig.rpSceneGroundingEnabled) {
+        mutableStateOf(tuningConfig.rpSceneGroundingEnabled)
+    }
+    var antiSlop by remember(tuningConfig.rpAntiSlopEnabled) { mutableStateOf(tuningConfig.rpAntiSlopEnabled) }
+    var creativeSampler by remember(tuningConfig.rpCreativeSamplerEnabled) {
+        mutableStateOf(tuningConfig.rpCreativeSamplerEnabled)
+    }
+
+    val colorScheme = MaterialTheme.colorScheme
+    val previewConfig = tuningConfig.copy(
+        rpBoostEnabled = enabled,
+        rpBoostStyle = style,
+        rpSceneGroundingEnabled = sceneGrounding,
+        rpAntiSlopEnabled = antiSlop,
+        rpCreativeSamplerEnabled = creativeSampler
+    )
+    val previewSampler = HybridOptimizer.resolveChatSampler(
+        config = previewConfig,
+        isRoleplayMode = true,
+        temperatureOverride = cardTempOverride
+    )
+
+    val titleText = if (!characterName.isNullOrBlank()) {
+        "Roleplay Boost • $characterName"
+    } else {
+        "Global Roleplay Boost Default"
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text(titleText) },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 460.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                if (!characterName.isNullOrBlank()) {
+                    Surface(
+                        shape = MaterialTheme.shapes.small,
+                        color = if (isCustomForCard) colorScheme.secondaryContainer else colorScheme.surfaceContainerHighest,
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 10.dp, vertical = 8.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = if (isCustomForCard) "Custom override for $characterName"
+                                else "Using Global Default",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (isCustomForCard) colorScheme.onSecondaryContainer else colorScheme.onSurfaceVariant,
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (isCustomForCard && onUseGlobalDefault != null) {
+                                TextButton(
+                                    onClick = {
+                                        onUseGlobalDefault()
+                                        onDismiss()
+                                    },
+                                    modifier = Modifier.testTag("rp_boost_reset_global_button")
+                                ) {
+                                    Text("Use Default")
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    Text(
+                        text = "Applies as the fallback for any character card without a custom Roleplay Boost override.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = colorScheme.onSurfaceVariant
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Enable Roleplay Boost", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            text = "Appends community guidance after your card's existing system prompt",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = enabled,
+                        onCheckedChange = { enabled = it },
+                        modifier = Modifier.testTag("rp_boost_enable_switch")
+                    )
+                }
+
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text("Style Profile", style = MaterialTheme.typography.labelLarge)
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        RoleplayBoostStyle.entries.forEach { entry ->
+                            FilterChip(
+                                selected = style == entry,
+                                enabled = enabled,
+                                onClick = { style = entry },
+                                label = { Text(entry.label) },
+                                modifier = Modifier.testTag("rp_boost_style_${entry.name.lowercase()}")
+                            )
+                        }
+                    }
+                    Text(
+                        text = style.tagline,
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (enabled) colorScheme.primary else colorScheme.onSurfaceVariant
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Scene Logic & Anti-Godmod", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            text = "Tracks objects, spatial continuity, subtext & stops speaking for {{user}}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = sceneGrounding,
+                        enabled = enabled,
+                        onCheckedChange = { sceneGrounding = it },
+                        modifier = Modifier.testTag("rp_boost_scene_switch")
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Anti-Slop & 4-Gram Blocker", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            text = "Native repetition penalty (${style.repPenalty}) + 4-gram loop block + bans AI clichés",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = antiSlop,
+                        enabled = enabled,
+                        onCheckedChange = { antiSlop = it },
+                        modifier = Modifier.testTag("rp_boost_antislop_switch")
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Creative Sampler Unlock", style = MaterialTheme.typography.titleSmall)
+                        Text(
+                            text = "Lifts Top-K past L3 ≤ 12 guard & sets higher natural temp/Top-P floor",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(
+                        checked = creativeSampler,
+                        enabled = enabled,
+                        onCheckedChange = { creativeSampler = it },
+                        modifier = Modifier.testTag("rp_boost_sampler_switch")
+                    )
+                }
+
+                Surface(
+                    shape = MaterialTheme.shapes.small,
+                    color = colorScheme.surfaceContainerHighest,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.padding(10.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = buildString {
+                                append("Active RP Sampler: Temp ")
+                                append(String.format(Locale.US, "%.2f", previewSampler.temperature))
+                                append(" • Top-K ${previewSampler.topK}")
+                                append(" • Top-P ${String.format(Locale.US, "%.2f", previewSampler.topP)}")
+                                previewSampler.repetitionPenalty?.let {
+                                    append(" • Rep ${String.format(Locale.US, "%.2f", it)}")
+                                }
+                                previewSampler.noRepeatNgramSize?.let {
+                                    append(" • ${it}-gram")
+                                }
+                            },
+                            style = MonoMetricSmall,
+                            color = colorScheme.primary
+                        )
+                        Text(
+                            text = "Your character card's existing system prompt, persona, memory & pins stay untouched at the top.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+
+                if (!characterName.isNullOrBlank() && onSaveAsGlobalDefault != null) {
+                    TextButton(
+                        onClick = {
+                            onSaveAsGlobalDefault(enabled, style, sceneGrounding, antiSlop, creativeSampler)
+                            onDismiss()
+                        },
+                        modifier = Modifier.testTag("rp_boost_save_global_button")
+                    ) {
+                        Text("Also save as Global Default")
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            TextButton(
+                onClick = {
+                    onSave(enabled, style, sceneGrounding, antiSlop, creativeSampler)
+                    onDismiss()
+                },
+                modifier = Modifier.testTag("rp_boost_apply_button")
+            ) {
+                Text(if (!characterName.isNullOrBlank()) "Save for Card" else stringResource(R.string.btn_apply))
             }
         },
         dismissButton = {

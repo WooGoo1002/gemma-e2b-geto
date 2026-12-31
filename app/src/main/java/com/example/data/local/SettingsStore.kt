@@ -2,11 +2,17 @@ package com.example.data.local
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.example.model.AppColorTheme
+import com.example.model.AppThemeMode
 import com.example.model.BackendMode
 import com.example.model.EngineActivationType
 import com.example.model.LocalServerConfig
+import com.example.model.NpuDispatchSource
+import com.example.model.RoleplayBoostStyle
 import com.example.model.ServerBindMode
 import com.example.model.SpeculativeMode
+import com.example.model.TranscribeEngineMode
+import com.example.model.TranscribeRecordMode
 import com.example.model.TuningConfig
 
 /**
@@ -37,6 +43,12 @@ class SettingsStore(context: Context) {
         val cpuActivation = runCatching {
             EngineActivationType.valueOf(prefs.getString(KEY_CPU_ACTIVATION_TYPE, defaults.cpuActivationType.name) ?: defaults.cpuActivationType.name)
         }.getOrDefault(defaults.cpuActivationType)
+        val rpStyle = runCatching {
+            RoleplayBoostStyle.valueOf(prefs.getString(KEY_RP_BOOST_STYLE, defaults.rpBoostStyle.name) ?: defaults.rpBoostStyle.name)
+        }.getOrDefault(defaults.rpBoostStyle)
+        val npuDispatchSource = runCatching {
+            NpuDispatchSource.valueOf(prefs.getString(KEY_NPU_DISPATCH_SOURCE, defaults.npuDispatchSource.name) ?: defaults.npuDispatchSource.name)
+        }.getOrDefault(defaults.npuDispatchSource)
 
         return TuningConfig(
             presetName = prefs.getString(KEY_PRESET_NAME, defaults.presetName) ?: defaults.presetName,
@@ -68,7 +80,14 @@ class SettingsStore(context: Context) {
             topP = prefs.getFloat(KEY_TOP_P, defaults.topP).coerceIn(0.1f, 1f),
             enableThinking = prefs.getBoolean(KEY_ENABLE_THINKING, defaults.enableThinking),
             enableKvCloneCheckpoint = prefs.getBoolean(KEY_ENABLE_KV_CLONE, defaults.enableKvCloneCheckpoint),
-            enableL3TopKGuard = prefs.getBoolean(KEY_ENABLE_L3_TOPK_GUARD, defaults.enableL3TopKGuard)
+            enableL3TopKGuard = prefs.getBoolean(KEY_ENABLE_L3_TOPK_GUARD, defaults.enableL3TopKGuard),
+            offloadVisionAudioToNpu = prefs.getBoolean(KEY_OFFLOAD_VISION_AUDIO_NPU, defaults.offloadVisionAudioToNpu),
+            npuDispatchSource = npuDispatchSource,
+            rpBoostEnabled = prefs.getBoolean(KEY_RP_BOOST_ENABLED, defaults.rpBoostEnabled),
+            rpBoostStyle = rpStyle,
+            rpAntiSlopEnabled = prefs.getBoolean(KEY_RP_ANTI_SLOP, defaults.rpAntiSlopEnabled),
+            rpCreativeSamplerEnabled = prefs.getBoolean(KEY_RP_CREATIVE_SAMPLER, defaults.rpCreativeSamplerEnabled),
+            rpSceneGroundingEnabled = prefs.getBoolean(KEY_RP_SCENE_GROUNDING, defaults.rpSceneGroundingEnabled)
         )
     }
 
@@ -104,6 +123,13 @@ class SettingsStore(context: Context) {
             .putBoolean(KEY_ENABLE_THINKING, cfg.enableThinking)
             .putBoolean(KEY_ENABLE_KV_CLONE, cfg.enableKvCloneCheckpoint)
             .putBoolean(KEY_ENABLE_L3_TOPK_GUARD, cfg.enableL3TopKGuard)
+            .putBoolean(KEY_OFFLOAD_VISION_AUDIO_NPU, cfg.offloadVisionAudioToNpu)
+            .putString(KEY_NPU_DISPATCH_SOURCE, cfg.npuDispatchSource.name)
+            .putBoolean(KEY_RP_BOOST_ENABLED, cfg.rpBoostEnabled)
+            .putString(KEY_RP_BOOST_STYLE, cfg.rpBoostStyle.name)
+            .putBoolean(KEY_RP_ANTI_SLOP, cfg.rpAntiSlopEnabled)
+            .putBoolean(KEY_RP_CREATIVE_SAMPLER, cfg.rpCreativeSamplerEnabled)
+            .putBoolean(KEY_RP_SCENE_GROUNDING, cfg.rpSceneGroundingEnabled)
             .apply()
     }
 
@@ -175,10 +201,147 @@ class SettingsStore(context: Context) {
         prefs.edit().putBoolean(KEY_CPU_LAB_EXPANDED, expanded).apply()
     }
 
+    fun loadNpuLabExpanded(): Boolean = prefs.getBoolean(KEY_NPU_LAB_EXPANDED, false)
+
+    fun saveNpuLabExpanded(expanded: Boolean) {
+        prefs.edit().putBoolean(KEY_NPU_LAB_EXPANDED, expanded).apply()
+    }
+
     fun loadChatFontSizeSp(): Int = prefs.getInt(KEY_CHAT_FONT_SIZE_SP, DEFAULT_CHAT_FONT_SIZE_SP).coerceIn(12, 24)
 
     fun saveChatFontSizeSp(fontSizeSp: Int) {
         prefs.edit().putInt(KEY_CHAT_FONT_SIZE_SP, fontSizeSp.coerceIn(12, 24)).apply()
+    }
+
+    fun loadAppThemeMode(): AppThemeMode =
+        runCatching {
+            AppThemeMode.valueOf(prefs.getString(KEY_APP_THEME_MODE, AppThemeMode.SYSTEM.name) ?: AppThemeMode.SYSTEM.name)
+        }.getOrDefault(AppThemeMode.SYSTEM)
+
+    fun saveAppThemeMode(mode: AppThemeMode) {
+        prefs.edit().putString(KEY_APP_THEME_MODE, mode.name).apply()
+    }
+
+    fun loadAppColorTheme(): AppColorTheme =
+        runCatching {
+            AppColorTheme.valueOf(prefs.getString(KEY_APP_COLOR_THEME, AppColorTheme.DYNAMIC.name) ?: AppColorTheme.DYNAMIC.name)
+        }.getOrDefault(AppColorTheme.DYNAMIC)
+
+    fun saveAppColorTheme(theme: AppColorTheme) {
+        prefs.edit().putString(KEY_APP_COLOR_THEME, theme.name).apply()
+    }
+
+    fun loadWebSearchEnabled(): Boolean = prefs.getBoolean(KEY_WEB_SEARCH_ENABLED, false)
+
+    fun saveWebSearchEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_WEB_SEARCH_ENABLED, enabled).apply()
+    }
+
+    fun loadFrontierModeEnabled(): Boolean = prefs.getBoolean(KEY_FRONTIER_MODE_ENABLED, true)
+
+    fun saveFrontierModeEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_FRONTIER_MODE_ENABLED, enabled).apply()
+    }
+
+    fun loadActiveAiChatSessionId(): String? =
+        prefs.getString(KEY_ACTIVE_AI_CHAT_SESSION_ID, null)?.takeIf { it.isNotBlank() }
+
+    fun saveActiveAiChatSessionId(sessionId: String?) {
+        prefs.edit().putString(KEY_ACTIVE_AI_CHAT_SESSION_ID, sessionId).apply()
+    }
+
+    fun loadImageMaxEdgePx(): Int =
+        prefs.getInt(KEY_IMAGE_MAX_EDGE_PX, 768).coerceIn(256, 2048)
+
+    fun saveImageMaxEdgePx(px: Int) {
+        prefs.edit().putInt(KEY_IMAGE_MAX_EDGE_PX, px.coerceIn(256, 2048)).apply()
+    }
+
+    fun loadTranscribeEngineMode(): TranscribeEngineMode =
+        runCatching {
+            TranscribeEngineMode.valueOf(
+                prefs.getString(KEY_TRANSCRIBE_ENGINE_MODE, TranscribeEngineMode.LIVE_FAST.name)
+                    ?: TranscribeEngineMode.LIVE_FAST.name
+            )
+        }.getOrDefault(TranscribeEngineMode.LIVE_FAST)
+
+    fun saveTranscribeEngineMode(mode: TranscribeEngineMode) {
+        prefs.edit().putString(KEY_TRANSCRIBE_ENGINE_MODE, mode.name).apply()
+    }
+
+    fun loadTranscribeRecordMode(): TranscribeRecordMode =
+        runCatching {
+            TranscribeRecordMode.valueOf(
+                prefs.getString(KEY_TRANSCRIBE_RECORD_MODE, TranscribeRecordMode.TOGGLE.name)
+                    ?: TranscribeRecordMode.TOGGLE.name
+            )
+        }.getOrDefault(TranscribeRecordMode.TOGGLE)
+
+    fun saveTranscribeRecordMode(mode: TranscribeRecordMode) {
+        prefs.edit().putString(KEY_TRANSCRIBE_RECORD_MODE, mode.name).apply()
+    }
+
+    fun loadTranscribeNoiseGateEnabled(): Boolean =
+        prefs.getBoolean(KEY_TRANSCRIBE_NOISE_GATE, true)
+
+    fun saveTranscribeNoiseGateEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_TRANSCRIBE_NOISE_GATE, enabled).apply()
+    }
+
+    fun loadTranscribeMaxChunkSec(): Int =
+        prefs.getInt(KEY_TRANSCRIBE_MAX_CHUNK_SEC, 18).coerceIn(6, 30)
+
+    fun saveTranscribeMaxChunkSec(sec: Int) {
+        prefs.edit().putInt(KEY_TRANSCRIBE_MAX_CHUNK_SEC, sec.coerceIn(6, 30)).apply()
+    }
+
+    fun loadListeningModelPath(): String? =
+        prefs.getString(KEY_LISTENING_MODEL_PATH, null)?.takeIf { it.isNotBlank() }
+
+    fun saveListeningModelPath(path: String?) {
+        prefs.edit().putString(KEY_LISTENING_MODEL_PATH, path).apply()
+    }
+
+    fun loadTempCallPitch(): Float =
+        prefs.getFloat(KEY_TEMP_CALL_PITCH, 1.0f).coerceIn(0.6f, 1.5f)
+
+    fun saveTempCallPitch(pitch: Float) {
+        prefs.edit().putFloat(KEY_TEMP_CALL_PITCH, pitch.coerceIn(0.6f, 1.5f)).apply()
+    }
+
+    fun loadTempCallRate(): Float =
+        prefs.getFloat(KEY_TEMP_CALL_RATE, 1.0f).coerceIn(0.7f, 1.45f)
+
+    fun saveTempCallRate(rate: Float) {
+        prefs.edit().putFloat(KEY_TEMP_CALL_RATE, rate.coerceIn(0.7f, 1.45f)).apply()
+    }
+
+    fun loadTempCallVoiceName(): String? =
+        prefs.getString(KEY_TEMP_CALL_VOICE_NAME, null)?.takeIf { it.isNotBlank() }
+
+    fun saveTempCallVoiceName(voiceName: String?) {
+        prefs.edit().putString(KEY_TEMP_CALL_VOICE_NAME, voiceName?.takeIf { it.isNotBlank() }).apply()
+    }
+
+    fun loadCallBargeInEnabled(): Boolean =
+        prefs.getBoolean(KEY_CALL_BARGE_IN, true)
+
+    fun saveCallBargeInEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_CALL_BARGE_IN, enabled).apply()
+    }
+
+    fun loadCallFillerEnabled(): Boolean =
+        prefs.getBoolean(KEY_CALL_FILLER, false)
+
+    fun saveCallFillerEnabled(enabled: Boolean) {
+        prefs.edit().putBoolean(KEY_CALL_FILLER, enabled).apply()
+    }
+
+    fun loadCallShowCaptions(): Boolean =
+        prefs.getBoolean(KEY_CALL_SHOW_CAPTIONS, true)
+
+    fun saveCallShowCaptions(show: Boolean) {
+        prefs.edit().putBoolean(KEY_CALL_SHOW_CAPTIONS, show).apply()
     }
 
     companion object {
@@ -214,6 +377,13 @@ class SettingsStore(context: Context) {
         private const val KEY_ENABLE_THINKING = "tuning_enable_thinking"
         private const val KEY_ENABLE_KV_CLONE = "tuning_enable_kv_clone"
         private const val KEY_ENABLE_L3_TOPK_GUARD = "tuning_enable_l3_topk_guard"
+        private const val KEY_OFFLOAD_VISION_AUDIO_NPU = "tuning_offload_vision_audio_npu"
+        private const val KEY_NPU_DISPATCH_SOURCE = "tuning_npu_dispatch_source"
+        private const val KEY_RP_BOOST_ENABLED = "tuning_rp_boost_enabled"
+        private const val KEY_RP_BOOST_STYLE = "tuning_rp_boost_style"
+        private const val KEY_RP_ANTI_SLOP = "tuning_rp_anti_slop"
+        private const val KEY_RP_CREATIVE_SAMPLER = "tuning_rp_creative_sampler"
+        private const val KEY_RP_SCENE_GROUNDING = "tuning_rp_scene_grounding"
 
         private const val KEY_SERVER_PORT = "server_port"
         private const val KEY_SERVER_BIND_MODE = "server_bind_mode"
@@ -228,7 +398,25 @@ class SettingsStore(context: Context) {
         private const val KEY_USER_PERSONA_DESC = "user_persona_desc"
         private const val KEY_GPU_LAB_EXPANDED = "gpu_lab_expanded"
         private const val KEY_CPU_LAB_EXPANDED = "cpu_lab_expanded"
+        private const val KEY_NPU_LAB_EXPANDED = "npu_lab_expanded"
         private const val KEY_CHAT_FONT_SIZE_SP = "chat_font_size_sp"
+        private const val KEY_APP_THEME_MODE = "app_theme_mode"
+        private const val KEY_APP_COLOR_THEME = "app_color_theme"
+        private const val KEY_WEB_SEARCH_ENABLED = "ai_chat_web_search_enabled"
+        private const val KEY_FRONTIER_MODE_ENABLED = "ai_chat_frontier_mode_enabled"
+        private const val KEY_ACTIVE_AI_CHAT_SESSION_ID = "ai_chat_active_session_id"
+        private const val KEY_IMAGE_MAX_EDGE_PX = "multimodal_image_max_edge_px"
+        private const val KEY_TRANSCRIBE_ENGINE_MODE = "transcribe_engine_mode"
+        private const val KEY_TRANSCRIBE_RECORD_MODE = "transcribe_record_mode"
+        private const val KEY_TRANSCRIBE_NOISE_GATE = "transcribe_noise_gate_enabled"
+        private const val KEY_TRANSCRIBE_MAX_CHUNK_SEC = "transcribe_max_chunk_sec"
+        private const val KEY_LISTENING_MODEL_PATH = "transcribe_listening_model_path"
+        private const val KEY_TEMP_CALL_PITCH = "call_temp_pitch"
+        private const val KEY_TEMP_CALL_RATE = "call_temp_rate"
+        private const val KEY_TEMP_CALL_VOICE_NAME = "call_temp_voice_name"
+        private const val KEY_CALL_BARGE_IN = "call_barge_in_enabled"
+        private const val KEY_CALL_FILLER = "call_filler_enabled"
+        private const val KEY_CALL_SHOW_CAPTIONS = "call_show_captions"
         const val DEFAULT_CHAT_FONT_SIZE_SP = 16
     }
 }

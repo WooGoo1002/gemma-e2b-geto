@@ -78,7 +78,8 @@ fun CharacterCardEditorDialog(
         tagsCsv: String,
         temperatureOverride: Float?,
         topPOverride: Float?,
-        topKOverride: Int?
+        topKOverride: Int?,
+        enableFileSending: Boolean
     ) -> Unit
 ) {
     val colorScheme = MaterialTheme.colorScheme
@@ -111,6 +112,9 @@ fun CharacterCardEditorDialog(
     }
     var customTopK by remember(initialCard) {
         mutableIntStateOf(initialCard?.topKOverride ?: globalTopK)
+    }
+    var enableFileSending by remember(initialCard) {
+        mutableStateOf(initialCard?.enableFileSending ?: false)
     }
 
     // Zero-permission Android Photo Picker
@@ -161,7 +165,8 @@ fun CharacterCardEditorDialog(
                                     tagsCsv,
                                     if (useCustomSampler) customTemp else null,
                                     if (useCustomSampler) customTopP else null,
-                                    if (useCustomSampler) customTopK else null
+                                    if (useCustomSampler) customTopK else null,
+                                    enableFileSending
                                 )
                             },
                             enabled = name.isNotBlank(),
@@ -418,6 +423,38 @@ fun CharacterCardEditorDialog(
                     modifier = Modifier.fillMaxWidth()
                 )
 
+                Surface(
+                    shape = MaterialTheme.shapes.large,
+                    color = colorScheme.surfaceContainerHigh,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 12.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 12.dp)) {
+                            Text(
+                                text = "Allow File Sending",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = colorScheme.onSurface
+                            )
+                            Text(
+                                text = "Enable attaching images, audio clips, and documents in chats with this character.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = enableFileSending,
+                            onCheckedChange = { enableFileSending = it },
+                            modifier = Modifier.testTag("card_editor_file_sending_switch")
+                        )
+                    }
+                }
+
                 Button(
                     onClick = {
                         onSave(
@@ -437,7 +474,8 @@ fun CharacterCardEditorDialog(
                             tagsCsv,
                             if (useCustomSampler) customTemp else null,
                             if (useCustomSampler) customTopP else null,
-                            if (useCustomSampler) customTopK else null
+                            if (useCustomSampler) customTopK else null,
+                            enableFileSending
                         )
                     },
                     enabled = name.isNotBlank(),

@@ -32,14 +32,16 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.CallSplit
 import androidx.compose.material.icons.automirrored.rounded.Send
 import androidx.compose.material.icons.rounded.AddComment
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Bookmark
+import androidx.compose.material.icons.rounded.Call
 import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.RecordVoiceOver
 import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.FastForward
 import androidx.compose.material.icons.rounded.FolderOpen
-import androidx.compose.material.icons.rounded.FormatSize
 import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
@@ -50,6 +52,7 @@ import androidx.compose.material.icons.rounded.PushPin
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.RestartAlt
 import androidx.compose.material.icons.rounded.Restore
+import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.Thermostat
@@ -92,21 +95,33 @@ import com.example.R
 import com.example.data.local.CharacterCardEntity
 import com.example.data.local.CharacterChatSessionEntity
 import com.example.data.local.CharacterMessageEntity
+import com.example.data.local.resolveEffectiveRoleplayBoost
 import com.example.model.AlternativeSwipeCodec
 import com.example.model.BackendMode
 import com.example.model.CharacterCardCodec
 import com.example.model.ModelImportState
+import com.example.model.RoleplayBoostStyle
 import com.example.model.TuningConfig
 import com.example.ui.components.CharacterAvatar
 import com.example.ui.components.CharacterBioDialog
 import com.example.ui.components.ChatMemoryDialog
 import com.example.ui.components.ContextShiftDialog
-import com.example.ui.components.FontSizeDialog
 import com.example.ui.components.GenerationSettingsDialog
+import com.example.ui.components.RoleplayBoostDialog
 import com.example.ui.components.RoleplayFormattedText
 import com.example.ui.components.SwipeAlternativeArrows
 import com.example.ui.components.TemperatureDialog
+import com.example.ui.components.ThinkingDisclosureCard
 import com.example.ui.components.TokenMonitorStrip
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.AttachFile
+import com.example.model.ChatAttachment
+import com.example.ui.components.AttachMediaSheet
+import com.example.ui.components.MessageAttachmentRow
+import com.example.ui.components.PendingAttachmentStrip
 import com.example.ui.components.UserPersonaDialog
 import com.example.ui.components.backendAccent
 import com.example.ui.theme.MonoMetricSmall
@@ -155,8 +170,22 @@ fun CharacterChatScreen(
     onCopyMessage: () -> Unit,
     onToggleThinking: (Boolean) -> Unit = {},
     chatFontSizeSp: Int = 16,
-    onFontSizeChange: (Int) -> Unit = {},
     onUpdateContextShift: (Boolean, Boolean, Int) -> Unit = { _, _, _ -> },
+    onUpdateCharacterRoleplayBoost: (Boolean, RoleplayBoostStyle, Boolean, Boolean, Boolean) -> Unit = { _, _, _, _, _ -> },
+    onResetCharacterRoleplayBoost: () -> Unit = {},
+    onSaveGlobalRoleplayBoost: (Boolean, RoleplayBoostStyle, Boolean, Boolean, Boolean) -> Unit = { _, _, _, _, _ -> },
+    onOpenOtherSettings: () -> Unit = {},
+    pendingAttachments: List<ChatAttachment> = emptyList(),
+    imageMaxEdgePx: Int = 768,
+    isProcessingAttachment: Boolean = false,
+    onToggleFileSending: (Boolean) -> Unit = {},
+    onImageMaxEdgeChange: (Int) -> Unit = {},
+    onPickImageUri: (android.net.Uri) -> Unit = {},
+    onPickAudioUri: (android.net.Uri) -> Unit = {},
+    onPickDocumentUri: (android.net.Uri) -> Unit = {},
+    onRemovePendingAttachment: (String) -> Unit = {},
+    onStartCall: () -> Unit = {},
+    onOpenVoiceTuning: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     BackHandler(onBack = onBack)
@@ -166,15 +195,32 @@ fun CharacterChatScreen(
     val listState = rememberLazyListState()
     val coroutineScope = rememberCoroutineScope()
     val modelReady = modelState is ModelImportState.Ready
+    var showAttachSheet by remember { mutableStateOf(false) }
+
+    val imagePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri -> if (uri != null) onPickImageUri(uri) }
+    val audioPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri -> if (uri != null) onPickAudioUri(uri) }
+    val documentPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri -> if (uri != null) onPickDocumentUri(uri) }
     val effectiveTemp = character.temperatureOverride ?: tuningConfig.temperature
+    val effectiveRpBoost = remember(character, tuningConfig) {
+        resolveEffectiveRoleplayBoost(character, tuningConfig)
+    }
+    val effectiveRpConfig = remember(effectiveRpBoost, tuningConfig) {
+        effectiveRpBoost.applyTo(tuningConfig)
+    }
 
     var showTempDialog by remember { mutableStateOf(false) }
     var showMemoryDialog by remember { mutableStateOf(false) }
     var showPersonaDialog by remember { mutableStateOf(false) }
     var showBioDialog by remember { mutableStateOf(false) }
     var showGenSettingsDialog by remember { mutableStateOf(false) }
-    var showFontSizeDialog by remember { mutableStateOf(false) }
     var showContextShiftDialog by remember { mutableStateOf(false) }
+    var showRoleplayBoostDialog by remember { mutableStateOf(false) }
     var menuExpanded by remember { mutableStateOf(false) }
     var confirmReset by remember { mutableStateOf(false) }
     var rewindTarget by remember { mutableStateOf<CharacterMessageEntity?>(null) }
@@ -187,7 +233,8 @@ fun CharacterChatScreen(
         userPersonaName,
         userPersonaDescription,
         activeSession?.memoryNote,
-        messages
+        messages,
+        effectiveRpBoost
     ) {
         val sysToks = AlternativeSwipeCodec.estimateTokens(
             CharacterCardCodec.buildSystemPrompt(
@@ -195,7 +242,11 @@ fun CharacterChatScreen(
                 userName = userPersonaName,
                 userPersonaDescription = userPersonaDescription,
                 memoryNote = activeSession?.memoryNote.orEmpty(),
-                pinnedMessages = messages.filter { it.isPinned }.map { it.role to it.content }
+                pinnedMessages = messages.filter { it.isPinned }.map { it.role to it.content },
+                rpBoostEnabled = effectiveRpBoost.enabled,
+                rpBoostStyle = effectiveRpBoost.style,
+                rpSceneGrounding = effectiveRpBoost.sceneGrounding,
+                rpAntiSlop = effectiveRpBoost.antiSlop
             )
         )
         val msgToks = messages.sumOf { it.tokenCount ?: AlternativeSwipeCodec.estimateTokens(it.content) }
@@ -298,6 +349,30 @@ fun CharacterChatScreen(
                         }
                     }
 
+                    // Call Mode Button (Character.AI-style voice call)
+                    IconButton(
+                        onClick = onStartCall,
+                        modifier = Modifier.testTag("character_call_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Call,
+                            contentDescription = stringResource(R.string.cd_start_call),
+                            tint = if (modelReady) colorScheme.primary else colorScheme.onSurfaceVariant
+                        )
+                    }
+
+                    // Roleplay Boost Toggle / Inspector Icon
+                    IconButton(
+                        onClick = { showRoleplayBoostDialog = true },
+                        modifier = Modifier.testTag("character_rp_boost_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.AutoAwesome,
+                            contentDescription = "Roleplay Boost settings",
+                            tint = if (effectiveRpBoost.enabled) colorScheme.primary else colorScheme.onSurfaceVariant
+                        )
+                    }
+
                     // Chat History Sub-Page Icon
                     IconButton(
                         onClick = onOpenHistory,
@@ -398,6 +473,7 @@ fun CharacterChatScreen(
                                 BackendMode.CPU -> "Backend: CPU ${tuningConfig.cpuThreads}T"
                                 BackendMode.GPU -> "Backend: GPU"
                                 BackendMode.HYBRID -> "Backend: Hybrid"
+                                BackendMode.NPU -> "Backend: NPU 780"
                             }
                             DropdownMenuItem(
                                 text = { Text(label) },
@@ -447,13 +523,66 @@ fun CharacterChatScreen(
                         }
                         HorizontalDivider()
                         DropdownMenuItem(
-                            text = { Text("Text Size (${chatFontSizeSp}sp)") },
-                            leadingIcon = { Icon(Icons.Rounded.FormatSize, contentDescription = null) },
+                            text = {
+                                val scopeTag = if (effectiveRpBoost.isCustomForCard) "Card" else "Default"
+                                Text(
+                                    if (effectiveRpBoost.enabled) "Roleplay Boost (On • ${effectiveRpBoost.style.label} • $scopeTag)"
+                                    else "Roleplay Boost (Off • $scopeTag)"
+                                )
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    Icons.Rounded.AutoAwesome,
+                                    contentDescription = null,
+                                    tint = if (effectiveRpBoost.enabled) colorScheme.primary else colorScheme.onSurfaceVariant
+                                )
+                            },
                             onClick = {
                                 menuExpanded = false
-                                showFontSizeDialog = true
+                                showRoleplayBoostDialog = true
                             },
-                            modifier = Modifier.testTag("char_menu_font_size")
+                            modifier = Modifier.testTag("char_menu_rp_boost")
+                        )
+                        DropdownMenuItem(
+                            text = {
+                                Text(
+                                    if (character.enableFileSending) "File Sending: ON"
+                                    else "File Sending: Off"
+                                )
+                            },
+                            leadingIcon = {
+                                Icon(
+                                    imageVector = Icons.Rounded.AttachFile,
+                                    contentDescription = null,
+                                    tint = if (character.enableFileSending) colorScheme.primary else colorScheme.onSurfaceVariant
+                                )
+                            },
+                            onClick = {
+                                menuExpanded = false
+                                onToggleFileSending(!character.enableFileSending)
+                            },
+                            modifier = Modifier.testTag("char_menu_file_sending")
+                        )
+                        DropdownMenuItem(
+                            text = {
+                                val presetLabel = com.example.model.CallVoicePreset.fromId(character.voicePresetId)?.label ?: "Nova"
+                                Text("Call Voice ($presetLabel)")
+                            },
+                            leadingIcon = { Icon(Icons.Rounded.RecordVoiceOver, contentDescription = null) },
+                            onClick = {
+                                menuExpanded = false
+                                onOpenVoiceTuning()
+                            },
+                            modifier = Modifier.testTag("char_menu_voice")
+                        )
+                        DropdownMenuItem(
+                            text = { Text("Other Settings & Info") },
+                            leadingIcon = { Icon(Icons.Rounded.Settings, contentDescription = null) },
+                            onClick = {
+                                menuExpanded = false
+                                onOpenOtherSettings()
+                            },
+                            modifier = Modifier.testTag("char_menu_other_settings")
                         )
                         DropdownMenuItem(
                             text = {
@@ -610,54 +739,117 @@ fun CharacterChatScreen(
             tonalElevation = 2.dp,
             modifier = Modifier.fillMaxWidth()
         ) {
-            Row(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
                     .padding(horizontal = 12.dp, vertical = 10.dp),
-                verticalAlignment = Alignment.Bottom,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                verticalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                OutlinedTextField(
-                    value = draft,
-                    onValueChange = onDraftChange,
-                    placeholder = { Text("Message ${character.name}…") },
-                    maxLines = 4,
-                    shape = RoundedCornerShape(24.dp),
-                    colors = OutlinedTextFieldDefaults.colors(
-                        focusedContainerColor = colorScheme.surface,
-                        unfocusedContainerColor = colorScheme.surface
-                    ),
-                    modifier = Modifier
-                        .weight(1f)
-                        .testTag("character_chat_input")
-                )
-
-                if (isStreaming) {
-                    FilledIconButton(
-                        onClick = onStop,
-                        colors = IconButtonDefaults.filledIconButtonColors(
-                            containerColor = colorScheme.error,
-                            contentColor = colorScheme.onError
+                if (character.enableFileSending) {
+                    PendingAttachmentStrip(
+                        attachments = pendingAttachments,
+                        onRemove = onRemovePendingAttachment
+                    )
+                    if (isProcessingAttachment) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp),
+                            modifier = Modifier.padding(horizontal = 4.dp)
+                        ) {
+                            CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
+                            Text(
+                                text = "Preparing attachment…",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                }
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.Bottom,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    if (character.enableFileSending) {
+                        IconButton(
+                            onClick = { showAttachSheet = true },
+                            enabled = !isStreaming,
+                            modifier = Modifier.testTag("character_chat_attach")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Add,
+                                contentDescription = stringResource(R.string.cd_attach_file),
+                                tint = if (pendingAttachments.isNotEmpty()) colorScheme.primary else colorScheme.onSurfaceVariant
+                            )
+                        }
+                    }
+                    OutlinedTextField(
+                        value = draft,
+                        onValueChange = onDraftChange,
+                        placeholder = { Text("Message ${character.name}…") },
+                        maxLines = 4,
+                        shape = RoundedCornerShape(24.dp),
+                        colors = OutlinedTextFieldDefaults.colors(
+                            focusedContainerColor = colorScheme.surface,
+                            unfocusedContainerColor = colorScheme.surface
                         ),
                         modifier = Modifier
-                            .size(48.dp)
-                            .testTag("character_chat_stop")
-                    ) {
-                        Icon(Icons.Rounded.Stop, contentDescription = stringResource(R.string.cd_stop_inference))
-                    }
-                } else {
-                    FilledIconButton(
-                        onClick = onSend,
-                        enabled = modelReady && draft.isNotBlank(),
-                        modifier = Modifier
-                            .size(48.dp)
-                            .testTag("character_chat_send")
-                    ) {
-                        Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = stringResource(R.string.cd_send_message))
+                            .weight(1f)
+                            .testTag("character_chat_input")
+                    )
+
+                    if (isStreaming) {
+                        FilledIconButton(
+                            onClick = onStop,
+                            colors = IconButtonDefaults.filledIconButtonColors(
+                                containerColor = colorScheme.error,
+                                contentColor = colorScheme.onError
+                            ),
+                            modifier = Modifier
+                                .size(48.dp)
+                                .testTag("character_chat_stop")
+                        ) {
+                            Icon(Icons.Rounded.Stop, contentDescription = stringResource(R.string.cd_stop_inference))
+                        }
+                    } else {
+                        FilledIconButton(
+                            onClick = onSend,
+                            enabled = modelReady && (draft.isNotBlank() || (character.enableFileSending && pendingAttachments.isNotEmpty())) && !isProcessingAttachment,
+                            modifier = Modifier
+                                .size(48.dp)
+                                .testTag("character_chat_send")
+                        ) {
+                            Icon(Icons.AutoMirrored.Rounded.Send, contentDescription = stringResource(R.string.cd_send_message))
+                        }
                     }
                 }
             }
         }
+    }
+
+    if (showAttachSheet && character.enableFileSending) {
+        AttachMediaSheet(
+            imageMaxEdgePx = imageMaxEdgePx,
+            onImageMaxEdgeChange = onImageMaxEdgeChange,
+            onPickImage = {
+                imagePicker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+            },
+            onPickAudio = {
+                audioPicker.launch(arrayOf("audio/*"))
+            },
+            onPickDocument = {
+                documentPicker.launch(
+                    arrayOf(
+                        "application/pdf",
+                        "text/*",
+                        "application/json",
+                        "application/xml",
+                        "application/octet-stream"
+                    )
+                )
+            },
+            onDismiss = { showAttachSheet = false }
+        )
     }
 
     if (showTempDialog) {
@@ -700,6 +892,10 @@ fun CharacterChatScreen(
     }
 
     if (showGenSettingsDialog) {
+        val rpStatusLabel = buildString {
+            append(if (effectiveRpBoost.enabled) "On • ${effectiveRpBoost.style.label}" else "Off")
+            append(if (effectiveRpBoost.isCustomForCard) " (Card override)" else " (Global default)")
+        }
         GenerationSettingsDialog(
             tuningConfig = tuningConfig,
             selectedBackend = selectedBackend,
@@ -709,16 +905,23 @@ fun CharacterChatScreen(
             onBackendChange = onBackendChange,
             onToggleThinking = onToggleThinking,
             onOpenTempSlider = { showTempDialog = true },
-            onOpenFontSize = { showFontSizeDialog = true },
-            onOpenContextShift = { showContextShiftDialog = true }
+            onOpenContextShift = { showContextShiftDialog = true },
+            onOpenRoleplayBoost = { showRoleplayBoostDialog = true },
+            rpBoostLabel = rpStatusLabel,
+            rpBoostActive = effectiveRpBoost.enabled
         )
     }
 
-    if (showFontSizeDialog) {
-        FontSizeDialog(
-            currentSp = chatFontSizeSp,
-            onDismiss = { showFontSizeDialog = false },
-            onApply = onFontSizeChange
+    if (showRoleplayBoostDialog) {
+        RoleplayBoostDialog(
+            tuningConfig = effectiveRpConfig,
+            cardTempOverride = character.temperatureOverride,
+            characterName = character.name,
+            isCustomForCard = effectiveRpBoost.isCustomForCard,
+            onDismiss = { showRoleplayBoostDialog = false },
+            onUseGlobalDefault = onResetCharacterRoleplayBoost,
+            onSaveAsGlobalDefault = onSaveGlobalRoleplayBoost,
+            onSave = onUpdateCharacterRoleplayBoost
         )
     }
 
@@ -881,20 +1084,38 @@ private fun CharacterBubbleRow(
             },
             modifier = Modifier.widthIn(max = 620.dp)
         ) {
-            Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp)) {
+            Column(
+                modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                val msgAttachments = remember(msg.attachmentsJson) { msg.attachmentsList }
+                if (msgAttachments.isNotEmpty()) {
+                    MessageAttachmentRow(attachments = msgAttachments)
+                }
+                val thoughtText = if (!isUser) msg.thinkingText.orEmpty() else ""
+                val activelyThinking = !isUser && isStreaming && thoughtText.isNotBlank() && msg.content.isEmpty()
+                if (thoughtText.isNotBlank()) {
+                    ThinkingDisclosureCard(
+                        thinkingText = thoughtText,
+                        isActivelyThinking = activelyThinking,
+                        fontSizeSp = fontSizeSp
+                    )
+                }
                 if (!isUser && msg.content.isEmpty() && isStreaming) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
-                        Text(
-                            text = if (isLoadingEngine) "Loading engine weights…" else "$characterName is typing…",
-                            style = MaterialTheme.typography.bodyMedium,
-                            color = colorScheme.onSurfaceVariant
-                        )
+                    if (!activelyThinking) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
+                            Text(
+                                text = if (isLoadingEngine) "Loading engine weights…" else "$characterName is typing…",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = colorScheme.onSurfaceVariant
+                            )
+                        }
                     }
-                } else {
+                } else if (msg.content.isNotBlank() || !isUser) {
                     RoleplayFormattedText(
                         text = msg.content,
                         style = MaterialTheme.typography.bodyLarge.copy(

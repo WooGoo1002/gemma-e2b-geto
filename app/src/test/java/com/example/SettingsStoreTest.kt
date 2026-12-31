@@ -2,14 +2,18 @@ package com.example
 
 import androidx.test.core.app.ApplicationProvider
 import com.example.data.local.SettingsStore
+import com.example.model.AppColorTheme
+import com.example.model.AppThemeMode
 import com.example.model.BackendMode
 import com.example.model.EngineActivationType
 import com.example.model.LocalServerConfig
+import com.example.model.RoleplayBoostStyle
 import com.example.model.ServerBindMode
 import com.example.model.SpeculativeMode
 import com.example.model.TuningConfig
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import org.junit.runner.RunWith
@@ -26,6 +30,11 @@ class SettingsStoreTest {
         val writer = SettingsStore(ctx)
 
         assertFalse(writer.loadTuningConfig().enableThinking)
+        assertEquals(AppThemeMode.SYSTEM, writer.loadAppThemeMode())
+        assertEquals(AppColorTheme.DYNAMIC, writer.loadAppColorTheme())
+        assertFalse(writer.loadWebSearchEnabled())
+        assertTrue(writer.loadFrontierModeEnabled())
+        assertNull(writer.loadActiveAiChatSessionId())
 
         val customTuning = TuningConfig(
             presetName = "Poco Custom",
@@ -57,7 +66,14 @@ class SettingsStoreTest {
             topP = 0.85f,
             enableThinking = true,
             enableKvCloneCheckpoint = false,
-            enableL3TopKGuard = false
+            enableL3TopKGuard = false,
+            offloadVisionAudioToNpu = true,
+            npuDispatchSource = com.example.model.NpuDispatchSource.LOCAL_TMP_STAGED,
+            rpBoostEnabled = true,
+            rpBoostStyle = RoleplayBoostStyle.VIVID,
+            rpAntiSlopEnabled = false,
+            rpCreativeSamplerEnabled = false,
+            rpSceneGroundingEnabled = false
         )
         writer.saveTuningConfig(customTuning)
 
@@ -76,6 +92,11 @@ class SettingsStoreTest {
         writer.saveGpuLabExpanded(true)
         writer.saveCpuLabExpanded(true)
         writer.saveChatFontSizeSp(20)
+        writer.saveAppThemeMode(AppThemeMode.DARK)
+        writer.saveAppColorTheme(AppColorTheme.OCEAN_TEAL)
+        writer.saveWebSearchEnabled(true)
+        writer.saveFrontierModeEnabled(false)
+        writer.saveActiveAiChatSessionId("ai_session_42")
 
         // Fresh SettingsStore instance simulating app restart / APK update
         val reader = SettingsStore(ctx)
@@ -86,5 +107,10 @@ class SettingsStoreTest {
         assertTrue(reader.loadGpuLabExpanded())
         assertTrue(reader.loadCpuLabExpanded())
         assertEquals(20, reader.loadChatFontSizeSp())
+        assertEquals(AppThemeMode.DARK, reader.loadAppThemeMode())
+        assertEquals(AppColorTheme.OCEAN_TEAL, reader.loadAppColorTheme())
+        assertTrue(reader.loadWebSearchEnabled())
+        assertFalse(reader.loadFrontierModeEnabled())
+        assertEquals("ai_session_42", reader.loadActiveAiChatSessionId())
     }
 }

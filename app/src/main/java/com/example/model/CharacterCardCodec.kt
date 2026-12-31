@@ -100,6 +100,40 @@ object CharacterCardCodec {
         val topKOverride = edgeTuneExt?.let {
             if (it.has("top_k") && !it.isNull("top_k")) it.optInt("top_k") else null
         }
+        val rpBoostEnabledOverride = edgeTuneExt?.let {
+            if (it.has("rp_boost_enabled") && !it.isNull("rp_boost_enabled")) it.optBoolean("rp_boost_enabled") else null
+        }
+        val rpBoostStyleOverride = edgeTuneExt?.let {
+            if (it.has("rp_boost_style") && !it.isNull("rp_boost_style")) {
+                it.optString("rp_boost_style").takeIf { s -> runCatching { RoleplayBoostStyle.valueOf(s) }.isSuccess }
+            } else null
+        }
+        val rpAntiSlopOverride = edgeTuneExt?.let {
+            if (it.has("rp_anti_slop") && !it.isNull("rp_anti_slop")) it.optBoolean("rp_anti_slop") else null
+        }
+        val rpCreativeSamplerOverride = edgeTuneExt?.let {
+            if (it.has("rp_creative_sampler") && !it.isNull("rp_creative_sampler")) it.optBoolean("rp_creative_sampler") else null
+        }
+        val rpSceneGroundingOverride = edgeTuneExt?.let {
+            if (it.has("rp_scene_grounding") && !it.isNull("rp_scene_grounding")) it.optBoolean("rp_scene_grounding") else null
+        }
+        val voicePresetId = edgeTuneExt?.let {
+            if (it.has("voice_preset_id") && !it.isNull("voice_preset_id")) {
+                it.optString("voice_preset_id").takeIf { id -> CallVoicePreset.fromId(id) != null }
+            } else null
+        }
+        val voicePitchOverride = edgeTuneExt?.let {
+            if (it.has("voice_pitch") && !it.isNull("voice_pitch")) it.optDouble("voice_pitch").toFloat().coerceIn(0.6f, 1.5f) else null
+        }
+        val voiceRateOverride = edgeTuneExt?.let {
+            if (it.has("voice_rate") && !it.isNull("voice_rate")) it.optDouble("voice_rate").toFloat().coerceIn(0.7f, 1.45f) else null
+        }
+        val voiceNameOverride = edgeTuneExt?.let {
+            if (it.has("voice_name") && !it.isNull("voice_name")) it.optString("voice_name").takeIf { n -> n.isNotBlank() } else null
+        }
+        val callSkipActions = edgeTuneExt?.let {
+            if (it.has("call_skip_actions") && !it.isNull("call_skip_actions")) it.optBoolean("call_skip_actions") else true
+        } ?: true
 
         val now = System.currentTimeMillis()
         return CharacterCardEntity(
@@ -121,6 +155,16 @@ object CharacterCardCodec {
             temperatureOverride = tempOverride?.coerceIn(0f, 2f),
             topPOverride = topPOverride?.coerceIn(0.1f, 1f),
             topKOverride = topKOverride?.coerceIn(1, 128),
+            rpBoostEnabledOverride = rpBoostEnabledOverride,
+            rpBoostStyleOverride = rpBoostStyleOverride,
+            rpAntiSlopOverride = rpAntiSlopOverride,
+            rpCreativeSamplerOverride = rpCreativeSamplerOverride,
+            rpSceneGroundingOverride = rpSceneGroundingOverride,
+            voicePresetId = voicePresetId,
+            voicePitchOverride = voicePitchOverride,
+            voiceRateOverride = voiceRateOverride,
+            voiceNameOverride = voiceNameOverride,
+            callSkipActions = callSkipActions,
             createdAtMs = now,
             updatedAtMs = now,
             lastChattedAtMs = 0L
@@ -138,11 +182,26 @@ object CharacterCardCodec {
             .getOrDefault(JSONArray())
 
         val extensions = JSONObject()
-        if (card.temperatureOverride != null || card.topPOverride != null || card.topKOverride != null) {
+        val hasVoiceExt = card.voicePresetId != null ||
+            card.voicePitchOverride != null ||
+            card.voiceRateOverride != null ||
+            card.voiceNameOverride != null ||
+            !card.callSkipActions
+        if (card.temperatureOverride != null || card.topPOverride != null || card.topKOverride != null || card.hasCustomRpBoost || hasVoiceExt) {
             val edgeObj = JSONObject()
             card.temperatureOverride?.let { edgeObj.put("temperature", it.toDouble()) }
             card.topPOverride?.let { edgeObj.put("top_p", it.toDouble()) }
             card.topKOverride?.let { edgeObj.put("top_k", it) }
+            card.rpBoostEnabledOverride?.let { edgeObj.put("rp_boost_enabled", it) }
+            card.rpBoostStyleOverride?.let { edgeObj.put("rp_boost_style", it) }
+            card.rpAntiSlopOverride?.let { edgeObj.put("rp_anti_slop", it) }
+            card.rpCreativeSamplerOverride?.let { edgeObj.put("rp_creative_sampler", it) }
+            card.rpSceneGroundingOverride?.let { edgeObj.put("rp_scene_grounding", it) }
+            card.voicePresetId?.let { edgeObj.put("voice_preset_id", it) }
+            card.voicePitchOverride?.let { edgeObj.put("voice_pitch", it.toDouble()) }
+            card.voiceRateOverride?.let { edgeObj.put("voice_rate", it.toDouble()) }
+            card.voiceNameOverride?.let { edgeObj.put("voice_name", it) }
+            if (!card.callSkipActions) edgeObj.put("call_skip_actions", false)
             extensions.put("edgetune", edgeObj)
         }
 
@@ -456,13 +515,19 @@ object CharacterCardCodec {
 
     /**
      * Assembles a rich, ChatterUI-style system prompt from all character card fields.
+     * When [rpBoostEnabled] is true, layers community small-model roleplay cues after the card's
+     * existing prompt fields without ever overwriting them.
      */
     fun buildSystemPrompt(
         card: CharacterCardEntity,
         userName: String,
         userPersonaDescription: String = "",
         memoryNote: String = "",
-        pinnedMessages: List<Pair<String, String>> = emptyList()
+        pinnedMessages: List<Pair<String, String>> = emptyList(),
+        rpBoostEnabled: Boolean = false,
+        rpBoostStyle: RoleplayBoostStyle = RoleplayBoostStyle.NATURAL,
+        rpSceneGrounding: Boolean = true,
+        rpAntiSlop: Boolean = true
     ): String {
         val safeUser = userName.trim().ifEmpty { "User" }
         val parts = mutableListOf<String>()
@@ -503,6 +568,33 @@ object CharacterCardCodec {
         }
         if (card.postHistoryInstructions.isNotBlank()) {
             parts.add("[Style Note]\n${replaceMacros(card.postHistoryInstructions.trim(), card.name, safeUser)}")
+        }
+
+        if (rpBoostEnabled) {
+            val styleDirective = when (rpBoostStyle) {
+                RoleplayBoostStyle.NATURAL ->
+                    "Stay deeply embodied as {{char}}. Drive the scene forward with concrete sensory cues, body language, vocal tone, and distinct quirks."
+                RoleplayBoostStyle.VIVID ->
+                    "Write evocative, novelistic roleplay as {{char}}. Layer emotional subtext, internal reactions, micro-expressions, and tactile atmosphere while progressing the scene."
+                RoleplayBoostStyle.PUNCHY ->
+                    "Keep prose brisk, sharp, and grounded as {{char}}. Favor crisp dialogue, decisive physical action, and immediate stakes over filler."
+            }
+            val sceneBlock = if (rpSceneGrounding) {
+                " Track spatial positions, held items, and cause-and-effect continuity; read {{user}}'s subtext and introduce organic reactions or complications."
+            } else {
+                ""
+            }
+            val antiSlopBlock = if (rpAntiSlop) {
+                " Vary sentence openings and avoid recycled stock clichés ('shivers down spine', 'couldn't help but', 'a testament to', 'a beat')."
+            } else {
+                ""
+            }
+            val postHistoryRule =
+                "[Roleplay Boost (${rpBoostStyle.label})]\n" +
+                    styleDirective + sceneBlock + antiSlopBlock + "\n" +
+                    "[Post-History Rule: Output *actions/thoughts in italics* and \"dialogue in quotes\". " +
+                    "Write solely for {{char}}; never speak, act, or narrate feelings for {{user}}.]"
+            parts.add(replaceMacros(postHistoryRule, card.name, safeUser))
         }
 
         return compactSystemPrompt(parts.joinToString("\n\n"))

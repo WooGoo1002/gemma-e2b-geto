@@ -54,6 +54,31 @@ interface EdgeTuneDao {
     @Query("UPDATE character_cards SET activeSessionId = :sessionId, lastChattedAtMs = :updatedAtMs WHERE id = :id")
     suspend fun updateCharacterActiveSession(id: String, sessionId: String?, updatedAtMs: Long)
 
+    @Query("UPDATE character_cards SET enableFileSending = :enabled, updatedAtMs = :updatedAtMs WHERE id = :id")
+    suspend fun updateCharacterFileSending(id: String, enabled: Boolean, updatedAtMs: Long)
+
+    @Query(
+        """
+        UPDATE character_cards
+        SET voicePresetId = :presetId,
+            voicePitchOverride = :pitch,
+            voiceRateOverride = :rate,
+            voiceNameOverride = :voiceName,
+            callSkipActions = :skipActions,
+            updatedAtMs = :updatedAtMs
+        WHERE id = :id
+        """
+    )
+    suspend fun updateCharacterVoiceSettings(
+        id: String,
+        presetId: String?,
+        pitch: Float?,
+        rate: Float?,
+        voiceName: String?,
+        skipActions: Boolean,
+        updatedAtMs: Long
+    )
+
     // Character Chat Sessions (Chat History)
     @Query("SELECT * FROM character_chat_sessions WHERE characterId = :characterId ORDER BY updatedAtMs DESC")
     fun observeSessionsForCharacter(characterId: String): Flow<List<CharacterChatSessionEntity>>
@@ -113,7 +138,8 @@ interface EdgeTuneDao {
             isError = :isError,
             alternativesJson = :alternativesJson,
             activeAlternativeIndex = :activeAlternativeIndex,
-            alternativesMetaJson = :alternativesMetaJson
+            alternativesMetaJson = :alternativesMetaJson,
+            thinkingText = :thinkingText
         WHERE id = :id
         """
     )
@@ -128,7 +154,8 @@ interface EdgeTuneDao {
         isError: Boolean,
         alternativesJson: String,
         activeAlternativeIndex: Int,
-        alternativesMetaJson: String
+        alternativesMetaJson: String,
+        thinkingText: String? = null
     )
 
     @Query("UPDATE character_messages SET isPinned = :pinned WHERE id = :id")
@@ -148,4 +175,103 @@ interface EdgeTuneDao {
 
     @Query("DELETE FROM character_messages WHERE characterId = :characterId")
     suspend fun clearMessagesForCharacter(characterId: String)
+
+    @Query(
+        """
+        UPDATE character_cards
+        SET rpBoostEnabledOverride = :enabled,
+            rpBoostStyleOverride = :style,
+            rpSceneGroundingOverride = :sceneGrounding,
+            rpAntiSlopOverride = :antiSlop,
+            rpCreativeSamplerOverride = :creativeSampler,
+            updatedAtMs = :updatedAtMs
+        WHERE id = :id
+        """
+    )
+    suspend fun updateCharacterRoleplayBoost(
+        id: String,
+        enabled: Boolean?,
+        style: String?,
+        sceneGrounding: Boolean?,
+        antiSlop: Boolean?,
+        creativeSampler: Boolean?,
+        updatedAtMs: Long
+    )
+
+    // Standard AI Chat Sessions & Messages
+    @Query("SELECT * FROM ai_chat_sessions ORDER BY updatedAtMs DESC")
+    fun observeAiChatSessions(): Flow<List<AiChatSessionEntity>>
+
+    @Query("SELECT * FROM ai_chat_sessions ORDER BY updatedAtMs DESC")
+    suspend fun getAiChatSessions(): List<AiChatSessionEntity>
+
+    @Query("SELECT * FROM ai_chat_sessions WHERE id = :sessionId LIMIT 1")
+    suspend fun getAiChatSessionById(sessionId: String): AiChatSessionEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun upsertAiChatSession(session: AiChatSessionEntity)
+
+    @Query("UPDATE ai_chat_sessions SET title = :title, updatedAtMs = :updatedAtMs WHERE id = :sessionId")
+    suspend fun renameAiChatSession(sessionId: String, title: String, updatedAtMs: Long)
+
+    @Query("UPDATE ai_chat_sessions SET updatedAtMs = :updatedAtMs WHERE id = :sessionId")
+    suspend fun touchAiChatSession(sessionId: String, updatedAtMs: Long)
+
+    @Query("DELETE FROM ai_chat_sessions WHERE id = :sessionId")
+    suspend fun deleteAiChatSessionById(sessionId: String)
+
+    @Query("SELECT * FROM ai_chat_messages ORDER BY createdAtMs ASC, id ASC")
+    fun observeAllAiChatMessages(): Flow<List<AiChatMessageEntity>>
+
+    @Query("SELECT * FROM ai_chat_messages WHERE sessionId = :sessionId ORDER BY createdAtMs ASC, id ASC")
+    fun observeAiChatMessages(sessionId: String): Flow<List<AiChatMessageEntity>>
+
+    @Query("SELECT * FROM ai_chat_messages WHERE sessionId = :sessionId ORDER BY createdAtMs ASC, id ASC")
+    suspend fun getAiChatMessages(sessionId: String): List<AiChatMessageEntity>
+
+    @Query("SELECT * FROM ai_chat_messages WHERE id = :id LIMIT 1")
+    suspend fun getAiChatMessageById(id: Long): AiChatMessageEntity?
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertAiChatMessage(msg: AiChatMessageEntity): Long
+
+    @Query(
+        """
+        UPDATE ai_chat_messages
+        SET content = :content,
+            backendMode = :backendMode,
+            decodeTps = :decodeTps,
+            prefillTps = :prefillTps,
+            ttftMs = :ttftMs,
+            tokenCount = :tokenCount,
+            isError = :isError,
+            alternativesJson = :alternativesJson,
+            activeAlternativeIndex = :activeAlternativeIndex,
+            alternativesMetaJson = :alternativesMetaJson,
+            sourcesJson = :sourcesJson,
+            thinkingText = :thinkingText
+        WHERE id = :id
+        """
+    )
+    suspend fun updateAiChatMessageFull(
+        id: Long,
+        content: String,
+        backendMode: String?,
+        decodeTps: Double?,
+        prefillTps: Double?,
+        ttftMs: Long?,
+        tokenCount: Int?,
+        isError: Boolean,
+        alternativesJson: String,
+        activeAlternativeIndex: Int,
+        alternativesMetaJson: String,
+        sourcesJson: String,
+        thinkingText: String? = null
+    )
+
+    @Query("DELETE FROM ai_chat_messages WHERE sessionId = :sessionId")
+    suspend fun deleteAiChatMessagesBySessionId(sessionId: String)
+
+    @Query("DELETE FROM ai_chat_messages WHERE id = :id")
+    suspend fun deleteAiChatMessageById(id: Long)
 }

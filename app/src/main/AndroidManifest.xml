@@ -8,6 +8,7 @@
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE" />
     <uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC" />
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
 
     <application
         android:name=".EdgeTuneApp"
@@ -26,6 +27,21 @@
             android:required="false" />
         <uses-native-library
             android:name="libOpenCL.so"
+            android:required="false" />
+        <uses-native-library
+            android:name="libneuron_adapter_mgvi.so"
+            android:required="false" />
+        <uses-native-library
+            android:name="libneuron_runtime.so"
+            android:required="false" />
+        <uses-native-library
+            android:name="libneuron_runtime.7.so"
+            android:required="false" />
+        <uses-native-library
+            android:name="libneuron_platform.so"
+            android:required="false" />
+        <uses-native-library
+            android:name="libneuron_wrapper.so"
             android:required="false" />
 
         <activity

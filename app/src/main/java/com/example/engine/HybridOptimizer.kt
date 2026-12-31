@@ -4,6 +4,7 @@ import com.example.model.AlternativeSwipeCodec
 import com.example.model.BackendMode
 import com.example.model.BandwidthMetrics
 import com.example.model.EngineActivationType
+import com.example.model.RoleplayBoostStyle
 import com.example.model.SpeculativeMode
 import com.example.model.TuningConfig
 import kotlin.math.max
@@ -65,11 +66,33 @@ object HybridOptimizer {
     )
 
     /**
+     * Resolves the MediaTek NPU 780 configuration.
+     * Note: LiteRT-LM's NPU executor rejects ADAPTIVE speculative mode ("speculative decoding is always on"),
+     * so ADAPTIVE is safely downgraded to OFF while exact ON remains untouched if explicitly requested.
+     */
+    fun resolveNpuConfig(config: TuningConfig): TuningConfig = config.copy(
+        preferredBackend = BackendMode.NPU,
+        enableYnnpack = false,
+        gpuUseIrModel = false,
+        pinBigCoresOnly = false,
+        enableDiskCache = true,
+        filterKvChannels = true,
+        boostWorkerPriority = true,
+        speculativeMode = if (config.speculativeMode == SpeculativeMode.ADAPTIVE) {
+            SpeculativeMode.OFF
+        } else {
+            config.speculativeMode
+        },
+        speculativeLenience = 0.0f
+    )
+
+    /**
      * Resolves the runtime config for a single active chat/server engine backend.
      */
     fun resolveConfigForBackend(effectiveBackend: BackendMode, config: TuningConfig): TuningConfig =
         when (effectiveBackend) {
             BackendMode.GPU -> resolveGpuPrefillConfig(config)
+            BackendMode.NPU -> resolveNpuConfig(config)
             BackendMode.CPU, BackendMode.HYBRID -> resolveCpuDecodeConfig(config)
         }
 
@@ -118,6 +141,95 @@ object HybridOptimizer {
         filterKvChannels = true,
         enableThinking = false
     )
+
+    data class EffectiveRoleplaySampler(
+        val temperature: Float,
+        val topK: Int,
+        val topP: Double,
+        val repetitionPenalty: Float?,
+        val repPenaltyWindow: Int?,
+        val noRepeatNgramSize: Int?,
+        val ngramWindow: Int?
+    )
+
+    fun isBandwidthOptimizationActive(config: TuningConfig): Boolean =
+        config.enableKvCloneCheckpoint ||
+            config.enableL3TopKGuard ||
+            config.speculativeMode != SpeculativeMode.OFF ||
+            config.presetName.startsWith("BW Max")
+
+    fun revertBandwidthOptimization(current: TuningConfig, backup: TuningConfig?): TuningConfig {
+        if (backup != null) {
+            return backup.copy(
+                rpBoostEnabled = current.rpBoostEnabled,
+                rpBoostStyle = current.rpBoostStyle,
+                rpAntiSlopEnabled = current.rpAntiSlopEnabled,
+                rpCreativeSamplerEnabled = current.rpCreativeSamplerEnabled,
+                rpSceneGroundingEnabled = current.rpSceneGroundingEnabled
+            )
+        }
+        return current.copy(
+            presetName = "Hybrid • IR FP16 + YNN 3T",
+            speculativeMode = SpeculativeMode.OFF,
+            speculativeLenience = 0.0f,
+            topK = if (current.topK <= BandwidthMetrics.L3_CACHE_SAFE_TOP_K) 16 else current.topK,
+            enableKvCloneCheckpoint = false,
+            enableL3TopKGuard = false
+        )
+    }
+
+    fun resolveChatSampler(
+        config: TuningConfig,
+        isRoleplayMode: Boolean,
+        temperatureOverride: Float? = null,
+        topPOverride: Float? = null,
+        topKOverride: Int? = null
+    ): EffectiveRoleplaySampler {
+        val baseTemp = (temperatureOverride ?: config.temperature).coerceIn(0f, 2f)
+        val baseTopP = (topPOverride ?: config.topP).coerceIn(0.1f, 1f)
+        val rawTopK = (topKOverride ?: config.topK).coerceIn(1, 128)
+
+        if (!isRoleplayMode || !config.rpBoostEnabled) {
+            return EffectiveRoleplaySampler(
+                temperature = baseTemp,
+                topK = resolveEffectiveTopK(rawTopK, config),
+                topP = baseTopP.toDouble(),
+                repetitionPenalty = null,
+                repPenaltyWindow = null,
+                noRepeatNgramSize = null,
+                ngramWindow = null
+            )
+        }
+
+        val style = config.rpBoostStyle
+        val effTemp = if (config.rpCreativeSamplerEnabled && temperatureOverride == null) {
+            maxOf(baseTemp, style.targetTempFloor).coerceIn(0f, 2f)
+        } else {
+            baseTemp
+        }
+        val effTopP = if (config.rpCreativeSamplerEnabled && topPOverride == null) {
+            maxOf(baseTopP, style.targetTopP).coerceIn(0.1f, 1f)
+        } else {
+            baseTopP
+        }
+        val effTopK = if (config.rpCreativeSamplerEnabled && topKOverride == null) {
+            // Creative Roleplay unlocks wider candidate vocabulary instead of capping at L3 <= 12
+            maxOf(rawTopK, style.targetTopK).coerceIn(1, 128)
+        } else {
+            resolveEffectiveTopK(rawTopK, config)
+        }
+
+        val useAntiSlop = config.rpAntiSlopEnabled
+        return EffectiveRoleplaySampler(
+            temperature = effTemp,
+            topK = effTopK,
+            topP = effTopP.toDouble(),
+            repetitionPenalty = if (useAntiSlop) style.repPenalty.coerceAtLeast(1.0f) else null,
+            repPenaltyWindow = if (useAntiSlop) 64 else null,
+            noRepeatNgramSize = if (useAntiSlop) style.ngramSize.coerceAtLeast(0) else null,
+            ngramWindow = if (useAntiSlop) 96 else null
+        )
+    }
 
     fun resolveEffectiveTopK(requestedTopK: Int, config: TuningConfig): Int =
         BandwidthMetrics.effectiveTopK(requestedTopK, config.enableL3TopKGuard)

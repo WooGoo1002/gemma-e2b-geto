@@ -2,12 +2,22 @@
     <string name="app_name">Agnite RT</string>
     <string name="nav_chat">Chat</string>
     <string name="nav_characters">Cards</string>
+    <string name="nav_transcribe">Transcribe</string>
     <string name="nav_server">Host</string>
     <string name="nav_arena">Arena</string>
     <string name="nav_roofline">Roofline</string>
     <string name="nav_scripts">Playbook</string>
-    <string name="nav_telemetry">Telemetry</string>
+    <string name="nav_telemetry">Other Settings &amp; Info</string>
 
+    <string name="cd_attach_file">Attach image, audio, or document</string>
+    <string name="cd_remove_attachment">Remove attachment</string>
+    <string name="cd_transcribe_record">Start or stop recording</string>
+    <string name="cd_transcribe_ptt">Hold to speak, release to transcribe</string>
+    <string name="cd_transcribe_send_chat">Send transcript to AI Chat and reply</string>
+    <string name="cd_transcribe_model_setup">Listening model settings</string>
+    <string name="cd_start_call">Start voice call</string>
+    <string name="cd_end_call">End voice call</string>
+    <string name="cd_voice_tuning">Open voice tuning</string>
     <string name="cd_create_card">Create character card</string>
     <string name="cd_import_card">Import character card</string>
     <string name="cd_chat_history">Open chat history</string>
@@ -38,9 +48,9 @@
     <string name="cd_send_message">Send message</string>
     <string name="cd_new_chat">Start new chat</string>
     <string name="cd_copy_message">Copy assistant reply</string>
-    <string name="chat_placeholder">Ask anything (temporary chat)…</string>
-    <string name="chat_empty_title">Temporary Assistant</string>
-    <string name="chat_empty_subtitle">Quick offline Q&amp;A that clears when closed. Switch to Cards for saved characters.</string>
+    <string name="chat_placeholder">Message Agnite…</string>
+    <string name="chat_empty_title">Agnite Chat</string>
+    <string name="chat_empty_subtitle">Saved on-device conversations with Smart Mode and token-lean web search.</string>
 
     <string name="cd_import_model">Import LiteRT-LM model file</string>
     <string name="cd_run_race">Run three-way benchmark race</string>
@@ -87,5 +97,21 @@
     <string name="btn_apply_hybrid_winners">Apply IR FP16 + YNN 3T</string>
     <string name="bw_max_applied_snackbar">Bandwidth Max profile applied</string>
     <string name="btn_apply_bw_max">Apply Bandwidth Max</string>
+    <string name="btn_undo_bw">Undo Bandwidth Changes</string>
+    <string name="btn_revert_bw_baseline">Revert to Baseline Profile</string>
+    <string name="bw_undone_snackbar">Bandwidth changes reverted</string>
+    <string name="rp_boost_saved_snackbar">Roleplay Boost settings saved</string>
+    <string name="npu_applied_snackbar">NPU 780 backend selected for Arena &amp; Chat</string>
+    <string name="npu_cache_cleared_snackbar">NPU weight cache cleared</string>
+    <string name="npu_log_copied_snackbar">NPU ABI log copied</string>
+    <string name="npu_section_imported_snackbar">Imported NPU section into private storage</string>
+    <string name="npu_libs_copied_snackbar">Copied dispatch libs to app-private dir</string>
+    <string name="cd_refresh_storage">Refresh storage breakdown</string>
+    <string name="storage_cleanup_title">Storage &amp; Bloat Cleanup</string>
+    <string name="btn_clean_storage_junk">Clean Caches, NPU &amp; Junk</string>
+    <string name="btn_clear_listening_models">Clear ASR Model</string>
+    <string name="btn_clear_attachments">Clear Media</string>
+    <string name="btn_delete_all_models">Delete All Models</string>
+    <string name="arena_clean_storage_cta">Clean Bloat Now</string>
     <string name="error_generic_model">Failed to load or run the model file.</string>
 </resources>

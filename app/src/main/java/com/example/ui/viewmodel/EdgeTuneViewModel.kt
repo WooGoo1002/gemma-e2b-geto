@@ -7,21 +7,48 @@ import androidx.core.content.ContextCompat
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.example.EdgeTuneApp
+import com.example.data.local.AiChatMessageEntity
+import com.example.data.local.AiChatSessionEntity
+import com.example.data.local.AiChatSessionSummary
 import com.example.data.local.BenchmarkRun
 import com.example.data.local.CharacterCardEntity
 import com.example.data.local.CharacterChatSessionEntity
 import com.example.data.local.CharacterMessageEntity
 import com.example.data.local.CharacterSessionSummary
 import com.example.data.local.TuningPreset
+import com.example.data.local.WebSourceCodec
+import com.example.data.local.resolveEffectiveRoleplayBoost
+import com.example.engine.CallTarget
+import com.example.engine.CallTurnResult
+import com.example.engine.FrontierPromptOptimizer
 import com.example.engine.HardwareTelemetryProbe
 import com.example.engine.HybridOptimizer
 import com.example.engine.InferenceResult
+import com.example.engine.LiveTranscriberController
+import com.example.engine.MicroWebSearch
+import com.example.engine.TranscribeUiState
+import com.example.engine.Gemma4SectionRole
+import com.example.engine.KokoroPackVariant
+import com.example.engine.MediaTekNpuProbe
+import com.example.engine.NeuralPackState
+import com.example.engine.NpuAbiLogEntry
+import com.example.engine.NpuProbeReport
+import com.example.engine.NpuSectionArtifactStatus
+import com.example.engine.NpuSectionRunner
+import com.example.engine.VoiceCallController
+import com.example.engine.VoiceCallUiState
 import com.example.engine.canShareWarmEngine
 import com.example.model.AlternativeSwipeCodec
+import com.example.model.AppColorTheme
+import com.example.model.AppThemeMode
+import com.example.model.AttachmentCodec
 import com.example.model.BackendMode
 import com.example.model.BandwidthMetrics
 import com.example.model.BestRecords
+import com.example.model.CallTurnBudget
+import com.example.model.CallVoiceSettings
 import com.example.model.CharacterCardCodec
+import com.example.model.ChatAttachment
 import com.example.model.ChatMessage
 import com.example.model.ChatRole
 import com.example.model.SwipeMetric
@@ -36,14 +63,22 @@ import com.example.model.LocalServerConfig
 import com.example.model.LocalServerState
 import com.example.model.ModelDiagnostics
 import com.example.model.ModelImportState
+import com.example.model.NpuDispatchSource
 import com.example.model.RaceSlotState
 import com.example.model.RecordBaselines
+import com.example.model.RoleplayBoostStyle
 import com.example.model.RooflineCalculator
 import com.example.model.RooflineReport
 import com.example.model.SlotRunPhase
 import com.example.model.SpeculativeMode
+import com.example.model.TranscribeEngineMode
+import com.example.model.TranscribeRecordMode
 import com.example.model.TuningConfig
 import com.example.server.LocalServerService
+import com.example.util.AttachmentProcessor
+import com.example.util.StorageBreakdown
+import com.example.util.StorageCleanupManager
+import com.example.util.StorageCleanupResult
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -62,6 +97,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import java.io.File
 import java.util.UUID
 
 enum class ArenaRunMode { SINGLE, RACE_ALL_THREE }
@@ -71,6 +107,7 @@ enum class HistoryFilter(val label: String) {
     CPU("CPU"),
     GPU("GPU"),
     HYBRID("Hybrid"),
+    NPU("NPU"),
     RECORDS("Beats Record")
 }
 
@@ -114,12 +151,19 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
             bestGpuDecode = runs.filter { it.backendMode == "GPU" }.maxOfOrNull { it.decodeTps },
             bestGpuPrefill = runs.filter { it.backendMode == "GPU" }.maxOfOrNull { it.prefillTps },
             bestHybridDecode = runs.filter { it.backendMode == "HYBRID" }.maxOfOrNull { it.decodeTps },
-            bestHybridPrefill = runs.filter { it.backendMode == "HYBRID" }.maxOfOrNull { it.prefillTps }
+            bestHybridPrefill = runs.filter { it.backendMode == "HYBRID" }.maxOfOrNull { it.prefillTps },
+            bestNpuDecode = runs.filter { it.backendMode == "NPU" }.maxOfOrNull { it.decodeTps },
+            bestNpuPrefill = runs.filter { it.backendMode == "NPU" }.maxOfOrNull { it.prefillTps }
         )
     }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), BestRecords())
 
     private val _tuningConfig = container.tuningConfig
     val tuningConfig: StateFlow<TuningConfig> = _tuningConfig.asStateFlow()
+
+    private val _preBandwidthBackup = MutableStateFlow<TuningConfig?>(null)
+    val canUndoBandwidthTuning: StateFlow<Boolean> = _preBandwidthBackup
+        .map { it != null }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), false)
 
     val serverConfig: StateFlow<LocalServerConfig> = container.serverConfig.asStateFlow()
     val serverState: StateFlow<LocalServerState> = container.serverState.asStateFlow()
@@ -150,7 +194,8 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
         mapOf(
             BackendMode.CPU to RaceSlotState(BackendMode.CPU),
             BackendMode.GPU to RaceSlotState(BackendMode.GPU),
-            BackendMode.HYBRID to RaceSlotState(BackendMode.HYBRID)
+            BackendMode.HYBRID to RaceSlotState(BackendMode.HYBRID),
+            BackendMode.NPU to RaceSlotState(BackendMode.NPU)
         )
     )
     val raceSlots: StateFlow<Map<BackendMode, RaceSlotState>> = _raceSlots.asStateFlow()
@@ -182,6 +227,32 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
     private val _cpuLabExpanded = MutableStateFlow(settingsStore.loadCpuLabExpanded())
     val cpuLabExpanded: StateFlow<Boolean> = _cpuLabExpanded.asStateFlow()
 
+    private val _npuLabExpanded = MutableStateFlow(settingsStore.loadNpuLabExpanded())
+    val npuLabExpanded: StateFlow<Boolean> = _npuLabExpanded.asStateFlow()
+
+    private val _npuProbeReport = MutableStateFlow(
+        MediaTekNpuProbe.scanEnvironment(application, container.tuningConfig.value.npuDispatchSource)
+    )
+    val npuProbeReport: StateFlow<NpuProbeReport> = _npuProbeReport.asStateFlow()
+
+    private val _npuCacheSizeMb = MutableStateFlow(runner.getNpuCacheSizeMb())
+    val npuCacheSizeMb: StateFlow<Double> = _npuCacheSizeMb.asStateFlow()
+
+    private val _npuSections = MutableStateFlow(MediaTekNpuProbe.scanStagedSections(application))
+    val npuSections: StateFlow<List<NpuSectionArtifactStatus>> = _npuSections.asStateFlow()
+
+    private val _npuAbiLogs = MutableStateFlow(MediaTekNpuProbe.getAbiLogs())
+    val npuAbiLogs: StateFlow<List<NpuAbiLogEntry>> = _npuAbiLogs.asStateFlow()
+
+    private val _isTestingNpuSections = MutableStateFlow(false)
+    val isTestingNpuSections: StateFlow<Boolean> = _isTestingNpuSections.asStateFlow()
+
+    private val _storageBreakdown = MutableStateFlow(StorageBreakdown())
+    val storageBreakdown: StateFlow<StorageBreakdown> = _storageBreakdown.asStateFlow()
+
+    private val _isCleaningStorage = MutableStateFlow(false)
+    val isCleaningStorage: StateFlow<Boolean> = _isCleaningStorage.asStateFlow()
+
     private val _chatFontSizeSp = MutableStateFlow(settingsStore.loadChatFontSizeSp())
     val chatFontSizeSp: StateFlow<Int> = _chatFontSizeSp.asStateFlow()
 
@@ -190,6 +261,68 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
         _chatFontSizeSp.value = clamped
         settingsStore.saveChatFontSizeSp(clamped)
     }
+
+    private val _appThemeMode = MutableStateFlow(settingsStore.loadAppThemeMode())
+    val appThemeMode: StateFlow<AppThemeMode> = _appThemeMode.asStateFlow()
+
+    fun setAppThemeMode(mode: AppThemeMode) {
+        _appThemeMode.value = mode
+        settingsStore.saveAppThemeMode(mode)
+    }
+
+    private val _appColorTheme = MutableStateFlow(settingsStore.loadAppColorTheme())
+    val appColorTheme: StateFlow<AppColorTheme> = _appColorTheme.asStateFlow()
+
+    fun setAppColorTheme(theme: AppColorTheme) {
+        _appColorTheme.value = theme
+        settingsStore.saveAppColorTheme(theme)
+    }
+
+    private val _webSearchEnabled = MutableStateFlow(settingsStore.loadWebSearchEnabled())
+    val webSearchEnabled: StateFlow<Boolean> = _webSearchEnabled.asStateFlow()
+
+    fun setWebSearchEnabled(enabled: Boolean) {
+        _webSearchEnabled.value = enabled
+        settingsStore.saveWebSearchEnabled(enabled)
+    }
+
+    private val _frontierModeEnabled = MutableStateFlow(settingsStore.loadFrontierModeEnabled())
+    val frontierModeEnabled: StateFlow<Boolean> = _frontierModeEnabled.asStateFlow()
+
+    fun setFrontierModeEnabled(enabled: Boolean) {
+        _frontierModeEnabled.value = enabled
+        settingsStore.saveFrontierModeEnabled(enabled)
+    }
+
+    // Persistent AI Chat History State
+    private val _activeAiSessionId = MutableStateFlow(settingsStore.loadActiveAiChatSessionId())
+    val activeAiSessionId: StateFlow<String?> = _activeAiSessionId.asStateFlow()
+
+    val aiChatSessions: StateFlow<List<AiChatSessionSummary>> = combine(
+        repository.aiChatSessions,
+        repository.allAiChatMessages
+    ) { sessions, allMsgs ->
+        val grouped = allMsgs.groupBy { it.sessionId }
+        sessions.map { s ->
+            val sMsgs = grouped[s.id].orEmpty()
+            val last = sMsgs.lastOrNull()
+            AiChatSessionSummary(
+                session = s,
+                messageCount = sMsgs.size,
+                lastPreview = last?.content?.replace("\n", " ")?.trim()
+                    ?.ifEmpty { AttachmentCodec.compactSummaryTag(last.attachmentsList) }.orEmpty(),
+                lastRole = last?.role,
+                hasWebSources = sMsgs.any { it.sourcesJson.isNotBlank() && it.sourcesJson != "[]" }
+            )
+        }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), emptyList())
+
+    val activeAiSession: StateFlow<AiChatSessionEntity?> = combine(
+        aiChatSessions,
+        _activeAiSessionId
+    ) { list, sid ->
+        sid?.let { id -> list.firstOrNull { it.session.id == id }?.session }
+    }.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5000), null)
 
     private val _isChatStreaming = MutableStateFlow(false)
     val isChatStreaming: StateFlow<Boolean> = _isChatStreaming.asStateFlow()
@@ -230,7 +363,8 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
                     CharacterSessionSummary(
                         session = s,
                         messageCount = sMsgs.size,
-                        lastPreview = last?.content?.replace("\n", " ")?.trim().orEmpty(),
+                        lastPreview = last?.content?.replace("\n", " ")?.trim()
+                            ?.ifEmpty { AttachmentCodec.compactSummaryTag(last.attachmentsList) }.orEmpty(),
                         lastRole = last?.role
                     )
                 }
@@ -269,6 +403,64 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
 
     private val _characterLiveStats = MutableStateFlow(LiveTokenStats())
     val characterLiveStats: StateFlow<LiveTokenStats> = _characterLiveStats.asStateFlow()
+
+    // Multimodal Attachments (AI Chat & opt-in Character Cards)
+    private val _chatPendingAttachments = MutableStateFlow<List<ChatAttachment>>(emptyList())
+    val chatPendingAttachments: StateFlow<List<ChatAttachment>> = _chatPendingAttachments.asStateFlow()
+
+    private val _characterPendingAttachments = MutableStateFlow<List<ChatAttachment>>(emptyList())
+    val characterPendingAttachments: StateFlow<List<ChatAttachment>> = _characterPendingAttachments.asStateFlow()
+
+    private val _isProcessingAttachment = MutableStateFlow(false)
+    val isProcessingAttachment: StateFlow<Boolean> = _isProcessingAttachment.asStateFlow()
+
+    private val _imageMaxEdgePx = MutableStateFlow(settingsStore.loadImageMaxEdgePx())
+    val imageMaxEdgePx: StateFlow<Int> = _imageMaxEdgePx.asStateFlow()
+
+    // Live Chunked Transcribe
+    private val transcriber = LiveTranscriberController(getApplication(), runner, viewModelScope)
+    val transcribeState: StateFlow<TranscribeUiState> = transcriber.state
+
+    private val _transcribeEngineMode = MutableStateFlow(settingsStore.loadTranscribeEngineMode())
+    val transcribeEngineMode: StateFlow<TranscribeEngineMode> = _transcribeEngineMode.asStateFlow()
+
+    private val _transcribeRecordMode = MutableStateFlow(settingsStore.loadTranscribeRecordMode())
+    val transcribeRecordMode: StateFlow<TranscribeRecordMode> = _transcribeRecordMode.asStateFlow()
+
+    private val _transcribeNoiseGate = MutableStateFlow(settingsStore.loadTranscribeNoiseGateEnabled())
+    val transcribeNoiseGate: StateFlow<Boolean> = _transcribeNoiseGate.asStateFlow()
+
+    private val _transcribeMaxChunkSec = MutableStateFlow(settingsStore.loadTranscribeMaxChunkSec())
+    val transcribeMaxChunkSec: StateFlow<Int> = _transcribeMaxChunkSec.asStateFlow()
+
+    private val _listeningModelPath = MutableStateFlow(settingsStore.loadListeningModelPath())
+    val listeningModelPath: StateFlow<String?> = _listeningModelPath.asStateFlow()
+
+    private val _isImportingListeningModel = MutableStateFlow(false)
+    val isImportingListeningModel: StateFlow<Boolean> = _isImportingListeningModel.asStateFlow()
+
+    // Low-Latency Call Mode (Character.AI-style + pipelined streaming TTS)
+    private val voiceCall = VoiceCallController(getApplication(), viewModelScope)
+    val callState: StateFlow<VoiceCallUiState> = voiceCall.state
+    val neuralPackState: StateFlow<NeuralPackState> = voiceCall.neuralPackState
+
+    private val _tempCallVoice = MutableStateFlow(
+        CallVoiceSettings.standardTempDefault(
+            pitch = settingsStore.loadTempCallPitch(),
+            rate = settingsStore.loadTempCallRate(),
+            voiceName = settingsStore.loadTempCallVoiceName()
+        )
+    )
+    val tempCallVoice: StateFlow<CallVoiceSettings> = _tempCallVoice.asStateFlow()
+
+    private val _callBargeInEnabled = MutableStateFlow(settingsStore.loadCallBargeInEnabled())
+    val callBargeInEnabled: StateFlow<Boolean> = _callBargeInEnabled.asStateFlow()
+
+    private val _callFillerEnabled = MutableStateFlow(settingsStore.loadCallFillerEnabled())
+    val callFillerEnabled: StateFlow<Boolean> = _callFillerEnabled.asStateFlow()
+
+    private val _callShowCaptions = MutableStateFlow(settingsStore.loadCallShowCaptions())
+    val callShowCaptions: StateFlow<Boolean> = _callShowCaptions.asStateFlow()
 
     private val _modelDiagnostics = MutableStateFlow<ModelDiagnostics?>(null)
     val modelDiagnostics: StateFlow<ModelDiagnostics?> = _modelDiagnostics.asStateFlow()
@@ -311,8 +503,19 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
     init {
         viewModelScope.launch {
             repository.seedBuiltInPresetsIfNeeded()
+            val savedSid = _activeAiSessionId.value
+            if (savedSid != null) {
+                val existing = repository.getAiChatSessionById(savedSid)
+                if (existing != null) {
+                    loadAiSessionMessages(savedSid)
+                } else {
+                    _activeAiSessionId.value = null
+                    settingsStore.saveActiveAiChatSessionId(null)
+                }
+            }
         }
         container.apiServerManager.refreshNetworkUrls(container.serverConfig.value.port)
+        refreshStorageBreakdown()
         (_modelState.value as? ModelImportState.Ready)?.let { existing ->
             refreshModelDiagnostics(existing.localPath)
             preloadActiveChatEngineIfIdle()
@@ -326,6 +529,7 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
         val ready = _modelState.value as? ModelImportState.Ready ?: return
         if (_isRunning.value || _isChatStreaming.value || _generatingCharacterId.value != null ||
             _gpuAutoTuneState.value.isRunning || _cpuAutoTuneState.value.isRunning ||
+            transcribeState.value.isRecording || transcribeState.value.isFinalizing ||
             container.serverState.value.activeRequests > 0
         ) {
             return
@@ -384,6 +588,165 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
         settingsStore.saveCpuLabExpanded(expanded)
     }
 
+    fun setNpuLabExpanded(expanded: Boolean) {
+        _npuLabExpanded.value = expanded
+        settingsStore.saveNpuLabExpanded(expanded)
+    }
+
+    fun refreshNpuProbe() {
+        val app = getApplication<Application>()
+        val source = _tuningConfig.value.npuDispatchSource
+        val currentCrash = _npuProbeReport.value.previousCrashStep
+        val fresh = MediaTekNpuProbe.scanEnvironment(app, source)
+        _npuProbeReport.value = if (fresh.previousCrashStep == null && currentCrash != null) {
+            fresh.copy(previousCrashStep = currentCrash)
+        } else {
+            fresh
+        }
+        _npuCacheSizeMb.value = runner.getNpuCacheSizeMb()
+        _npuSections.value = MediaTekNpuProbe.scanStagedSections(app, _npuSections.value)
+        _npuAbiLogs.value = MediaTekNpuProbe.getAbiLogs()
+    }
+
+    fun probeNpuLinker() {
+        viewModelScope.launch {
+            val app = getApplication<Application>()
+            val source = _tuningConfig.value.npuDispatchSource
+            val report = withContext(Dispatchers.IO) {
+                MediaTekNpuProbe.probeLinker(app, source)
+            }
+            _npuProbeReport.value = report
+            _npuAbiLogs.value = MediaTekNpuProbe.getAbiLogs()
+        }
+    }
+
+    fun setNpuDispatchSource(source: NpuDispatchSource) {
+        updateTuning { it.copy(npuDispatchSource = source) }
+        MediaTekNpuProbe.appendAbiLog("DispatchSource", "INFO", "Selected dispatchDir=${MediaTekNpuProbe.resolveDispatchDir(getApplication(), source)}")
+        refreshNpuProbe()
+    }
+
+    fun toggleOffloadVisionAudioToNpu() {
+        val next = !_tuningConfig.value.offloadVisionAudioToNpu
+        updateTuning { it.copy(offloadVisionAudioToNpu = next) }
+        MediaTekNpuProbe.appendAbiLog(
+            "MultimodalRouting",
+            "INFO",
+            if (next) "Hybrid Multimodal NPU Offload ENABLED (Vision & Audio -> NPU; Section0/3 -> CPU/GPU)"
+            else "Hybrid Multimodal NPU Offload DISABLED"
+        )
+        _npuAbiLogs.value = MediaTekNpuProbe.getAbiLogs()
+    }
+
+    fun copyStagedDispatchLibsToPrivate(onComplete: (Boolean, String) -> Unit) {
+        viewModelScope.launch {
+            val (ok, detail) = withContext(Dispatchers.IO) {
+                MediaTekNpuProbe.copyStagedLibsToPrivate(getApplication())
+            }
+            if (ok) {
+                updateTuning { it.copy(npuDispatchSource = NpuDispatchSource.APP_PRIVATE_COPY) }
+            }
+            refreshNpuProbe()
+            onComplete(ok, detail)
+        }
+    }
+
+    fun importNpuSection(uri: Uri, onComplete: (Result<NpuSectionArtifactStatus>) -> Unit) {
+        viewModelScope.launch {
+            val res = withContext(Dispatchers.IO) {
+                runCatching { MediaTekNpuProbe.importSectionFromUri(getApplication(), uri) }
+            }
+            refreshNpuProbe()
+            onComplete(res)
+        }
+    }
+
+    fun testNpuSection(role: Gemma4SectionRole) {
+        if (_isTestingNpuSections.value) return
+        val current = _npuSections.value.firstOrNull { it.role == role } ?: return
+        viewModelScope.launch {
+            _isTestingNpuSections.value = true
+            try {
+                _npuSections.update { list ->
+                    list.map { if (it.role == role) it.copy(isTesting = true, errorNote = null) else it }
+                }
+                val source = _tuningConfig.value.npuDispatchSource
+                val updated = withContext(Dispatchers.IO) {
+                    NpuSectionRunner.testSectionExecution(getApplication(), current, source)
+                }
+                _npuSections.update { list ->
+                    list.map { if (it.role == role) updated else it }
+                }
+            } finally {
+                _npuAbiLogs.value = MediaTekNpuProbe.getAbiLogs()
+                _isTestingNpuSections.value = false
+            }
+        }
+    }
+
+    fun testAllNpuSections() {
+        if (_isTestingNpuSections.value) return
+        val targets = _npuSections.value.filter { it.role.isNpuTarget && it.readable }
+        if (targets.isEmpty()) return
+        viewModelScope.launch {
+            _isTestingNpuSections.value = true
+            try {
+                val source = _tuningConfig.value.npuDispatchSource
+                for (sec in targets) {
+                    _npuSections.update { list ->
+                        list.map { if (it.role == sec.role) it.copy(isTesting = true, errorNote = null) else it }
+                    }
+                    val updated = withContext(Dispatchers.IO) {
+                        NpuSectionRunner.testSectionExecution(getApplication(), sec, source)
+                    }
+                    _npuSections.update { list ->
+                        list.map { if (it.role == sec.role) updated else it }
+                    }
+                    _npuAbiLogs.value = MediaTekNpuProbe.getAbiLogs()
+                }
+            } finally {
+                _npuAbiLogs.value = MediaTekNpuProbe.getAbiLogs()
+                _isTestingNpuSections.value = false
+            }
+        }
+    }
+
+    fun clearNpuAbiLogs() {
+        MediaTekNpuProbe.clearAbiLogs()
+        _npuAbiLogs.value = emptyList()
+    }
+
+    fun dismissNpuCrashBanner() {
+        MediaTekNpuProbe.clearNativeStep(getApplication())
+        _npuProbeReport.update { it.copy(previousCrashStep = null) }
+    }
+
+    fun clearNpuCache() {
+        cancelInference()
+        stopChat()
+        stopCharacterChat()
+        viewModelScope.launch {
+            runner.clearNpuCaches()
+            _npuCacheSizeMb.value = runner.getNpuCacheSizeMb()
+            refreshModelDiagnostics()
+            refreshStorageBreakdown()
+        }
+    }
+
+    fun applyNpuBackend() {
+        updateTuning { current ->
+            HybridOptimizer.resolveNpuConfig(current).copy(
+                presetName = "NPU 780 (MT6897)"
+            )
+        }
+    }
+
+    fun runNpuBenchmarkNow() {
+        applyNpuBackend()
+        _arenaRunMode.value = ArenaRunMode.SINGLE
+        startBenchmark()
+    }
+
     fun setUserPersonaName(name: String) {
         val clean = name.trim().ifEmpty { "User" }
         _userPersonaName.value = clean
@@ -437,6 +800,8 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
 
     fun refreshTelemetry() {
         _hardwareSnapshot.value = HardwareTelemetryProbe.capture(getApplication())
+        refreshNpuProbe()
+        refreshStorageBreakdown()
     }
 
     fun setArenaRunMode(mode: ArenaRunMode) {
@@ -521,6 +886,7 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
                     sizeBytes = info.sizeBytes
                 )
                 refreshModelDiagnostics(info.localPath)
+                refreshStorageBreakdown()
                 preloadActiveChatEngineIfIdle()
             } catch (e: CancellationException) {
                 throw e
@@ -615,6 +981,7 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
             } finally {
                 _isRunning.value = false
                 refreshTelemetry()
+                _npuAbiLogs.value = MediaTekNpuProbe.getAbiLogs()
             }
         }
     }
@@ -645,6 +1012,7 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             runner.clearGpuCaches()
             refreshModelDiagnostics()
+            refreshStorageBreakdown()
         }
     }
 
@@ -668,9 +1036,50 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
         updateTuning { current -> HybridOptimizer.applyHybridWinnerPreset(current) }
     }
 
+    private fun captureBandwidthBackupIfNeeded() {
+        if (_preBandwidthBackup.value == null) {
+            _preBandwidthBackup.value = _tuningConfig.value
+        }
+    }
+
+    fun toggleKvCloneCheckpoint() {
+        captureBandwidthBackupIfNeeded()
+        updateTuning { it.copy(enableKvCloneCheckpoint = !it.enableKvCloneCheckpoint) }
+    }
+
+    fun toggleL3TopKGuard() {
+        captureBandwidthBackupIfNeeded()
+        updateTuning { it.copy(enableL3TopKGuard = !it.enableL3TopKGuard) }
+    }
+
     fun applyBandwidthMaxPreset() {
+        captureBandwidthBackupIfNeeded()
         val hasSpec = _modelDiagnostics.value?.hasSpeculativeSupport ?: false
         updateTuning { current -> HybridOptimizer.applyBandwidthMaxPreset(current, hasSpec) }
+    }
+
+    fun undoBandwidthOptimization() {
+        val backup = _preBandwidthBackup.value
+        updateTuning { current -> HybridOptimizer.revertBandwidthOptimization(current, backup) }
+        _preBandwidthBackup.value = null
+    }
+
+    fun applyRoleplayBoostSettings(
+        enabled: Boolean,
+        style: RoleplayBoostStyle,
+        sceneGrounding: Boolean,
+        antiSlop: Boolean,
+        creativeSampler: Boolean
+    ) {
+        updateTuning { current ->
+            current.copy(
+                rpBoostEnabled = enabled,
+                rpBoostStyle = style,
+                rpSceneGroundingEnabled = sceneGrounding,
+                rpAntiSlopEnabled = antiSlop,
+                rpCreativeSamplerEnabled = creativeSampler
+            )
+        }
     }
 
     fun stopGpuAutoTune() {
@@ -826,6 +1235,8 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
         viewModelScope.launch {
             runner.clearCpuCaches()
             _cpuAutoTuneState.update { it.copy(cpuCacheSizeMb = runner.getCpuCacheSizeMb()) }
+            refreshModelDiagnostics()
+            refreshStorageBreakdown()
         }
     }
 
@@ -1017,9 +1428,94 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    private suspend fun loadAiSessionMessages(sessionId: String) {
+        val entities = repository.getAiChatMessages(sessionId)
+        val mapped = entities.map { e ->
+            val mode = e.backendMode?.let { runCatching { BackendMode.valueOf(it) }.getOrNull() }
+            ChatMessage(
+                id = e.id,
+                role = if (e.role == "user") ChatRole.USER else ChatRole.ASSISTANT,
+                text = e.content,
+                isStreaming = false,
+                backendMode = mode,
+                decodeTps = e.decodeTps,
+                prefillTps = e.prefillTps,
+                ttftMs = e.ttftMs,
+                tokenCount = e.tokenCount,
+                isError = e.isError,
+                alternatives = e.alternativesList,
+                activeAlternativeIndex = e.safeActiveIndex,
+                alternativeMetrics = e.alternativesMetrics,
+                sources = e.sourcesList,
+                thinkingText = e.thinkingText,
+                attachments = e.attachmentsList
+            )
+        }
+        nextChatId = (entities.maxOfOrNull { it.id } ?: 0L) + 1L
+        _chatMessages.value = mapped
+    }
+
+    private suspend fun ensureActiveAiSession(initialTitle: String = "New Chat"): String {
+        val existingId = _activeAiSessionId.value
+        if (existingId != null && repository.getAiChatSessionById(existingId) != null) {
+            return existingId
+        }
+        val newId = "ai_${UUID.randomUUID().toString().take(12)}"
+        val now = System.currentTimeMillis()
+        repository.saveAiChatSession(
+            AiChatSessionEntity(
+                id = newId,
+                title = initialTitle,
+                createdAtMs = now,
+                updatedAtMs = now
+            )
+        )
+        _activeAiSessionId.value = newId
+        settingsStore.saveActiveAiChatSessionId(newId)
+        return newId
+    }
+
+    fun selectAiChatSession(sessionId: String) {
+        stopChat()
+        _activeAiSessionId.value = sessionId
+        settingsStore.saveActiveAiChatSessionId(sessionId)
+        _chatPendingAttachments.value = emptyList()
+        _chatLiveStats.value = LiveTokenStats()
+        viewModelScope.launch {
+            loadAiSessionMessages(sessionId)
+            runner.resetConversationOnly()
+            _isEngineWarm.value = runner.isEngineWarm()
+        }
+    }
+
+    fun renameAiChatSession(sessionId: String, title: String) {
+        viewModelScope.launch {
+            repository.renameAiChatSession(sessionId, title)
+        }
+    }
+
+    fun deleteAiChatSession(sessionId: String) {
+        val wasActive = _activeAiSessionId.value == sessionId
+        if (wasActive) stopChat()
+        viewModelScope.launch {
+            repository.deleteAiChatSession(sessionId)
+            if (wasActive) {
+                _activeAiSessionId.value = null
+                settingsStore.saveActiveAiChatSessionId(null)
+                _chatMessages.value = emptyList()
+                _chatLiveStats.value = LiveTokenStats()
+                runner.resetConversationOnly()
+                _isEngineWarm.value = runner.isEngineWarm()
+            }
+        }
+    }
+
     fun startNewChat() {
         stopChat()
+        _activeAiSessionId.value = null
+        settingsStore.saveActiveAiChatSessionId(null)
         _chatMessages.value = emptyList()
+        _chatPendingAttachments.value = emptyList()
         _chatLiveStats.value = LiveTokenStats()
         viewModelScope.launch {
             runner.resetConversationOnly()
@@ -1040,6 +1536,7 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
 
     fun cycleAssistantAlternative(messageId: Long, delta: Int) {
         if (_isChatStreaming.value) return
+        var updatedMsg: ChatMessage? = null
         _chatMessages.update { list ->
             list.map { msg ->
                 if (msg.id != messageId) msg
@@ -1058,8 +1555,28 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
                             prefillTps = meta?.prefillTps ?: msg.prefillTps,
                             ttftMs = meta?.ttftMs ?: msg.ttftMs,
                             tokenCount = meta?.tokenCount ?: AlternativeSwipeCodec.estimateTokens(alts[nextIdx])
-                        )
+                        ).also { updatedMsg = it }
                     }
+                }
+            }
+        }
+        updatedMsg?.let { m ->
+            viewModelScope.launch {
+                if (repository.getAiChatMessageById(m.id) != null) {
+                    repository.updateAiChatMessageFull(
+                        id = m.id,
+                        content = m.text,
+                        backendMode = m.backendMode?.name,
+                        decodeTps = m.decodeTps,
+                        prefillTps = m.prefillTps,
+                        ttftMs = m.ttftMs,
+                        tokenCount = m.tokenCount,
+                        isError = m.isError,
+                        alternatives = m.safeAlternatives,
+                        activeIndex = m.safeActiveIndex,
+                        metrics = m.alternativeMetrics,
+                        sources = m.sources
+                    )
                 }
             }
         }
@@ -1070,17 +1587,21 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
         val current = _chatMessages.value
         val lastUserIdx = current.indexOfLast { it.role == ChatRole.USER }
         if (lastUserIdx < 0) return
-        val prompt = current[lastUserIdx].text
+        val lastUserMsg = current[lastUserIdx]
+        val prompt = lastUserMsg.text
         val lastMsg = current.lastOrNull()
+        val sessionId = _activeAiSessionId.value ?: return
         if (lastMsg != null && lastMsg.role == ChatRole.ASSISTANT && !lastMsg.isError) {
             val priorHistory = current.take(lastUserIdx)
                 .filter { !it.isError && it.text.isNotBlank() && !it.isStreaming }
                 .map { (if (it.role == ChatRole.ASSISTANT) "assistant" else "user") to it.text }
             streamAssistantTurn(
+                sessionId = sessionId,
                 prompt = prompt,
                 priorHistory = priorHistory,
                 targetAssistantId = lastMsg.id,
-                appendAlternative = true
+                appendAlternative = true,
+                attachments = lastUserMsg.attachments
             )
         } else {
             sendChatMessage(overrideText = prompt)
@@ -1089,49 +1610,113 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
 
     fun sendChatMessage(overrideText: String? = null) {
         val text = (overrideText ?: _chatDraft.value).trim()
-        if (text.isEmpty() || _isChatStreaming.value) return
+        val pending = if (overrideText == null) _chatPendingAttachments.value else emptyList()
+        if ((text.isEmpty() && pending.isEmpty()) || _isChatStreaming.value) return
         val ready = _modelState.value as? ModelImportState.Ready ?: return
-        _chatDraft.value = ""
+        if (overrideText == null) {
+            _chatDraft.value = ""
+            _chatPendingAttachments.value = emptyList()
+        }
 
         val backend = _chatBackend.value
         val priorHistory = _chatMessages.value
             .filter { !it.isError && it.text.isNotBlank() && !it.isStreaming }
             .map { (if (it.role == ChatRole.ASSISTANT) "assistant" else "user") to it.text }
 
-        val userMsg = ChatMessage(
-            id = nextChatId++,
-            role = ChatRole.USER,
-            text = text,
-            tokenCount = AlternativeSwipeCodec.estimateTokens(text)
-        )
-        val assistantId = nextChatId++
-        val assistantMsg = ChatMessage(
-            id = assistantId,
-            role = ChatRole.ASSISTANT,
-            text = "",
-            isStreaming = true,
-            backendMode = backend,
-            alternatives = listOf(""),
-            activeAlternativeIndex = 0
-        )
-        _chatMessages.update { it + userMsg + assistantMsg }
-        streamAssistantTurn(
-            prompt = text,
-            priorHistory = priorHistory,
-            targetAssistantId = assistantId,
-            appendAlternative = false,
-            readyModel = ready
-        )
+        _isChatStreaming.value = true
+        activeChatJob = viewModelScope.launch {
+            val titleSource = text.ifBlank { AttachmentCodec.compactSummaryTag(pending) }
+            val sessionId = ensureActiveAiSession(initialTitle = WebSourceCodec.autoTitleFromPrompt(titleSource))
+            val isFirstTurn = priorHistory.isEmpty()
+            if (isFirstTurn) {
+                repository.renameAiChatSession(sessionId, WebSourceCodec.autoTitleFromPrompt(titleSource))
+            }
+            val userTokCount = AlternativeSwipeCodec.estimateTokens(titleSource)
+            val userDbId = repository.addAiChatMessage(
+                AiChatMessageEntity(
+                    sessionId = sessionId,
+                    role = "user",
+                    content = text,
+                    tokenCount = userTokCount,
+                    attachmentsJson = AttachmentCodec.encode(pending)
+                )
+            )
+            val assistantDbId = repository.addAiChatMessage(
+                AiChatMessageEntity(
+                    sessionId = sessionId,
+                    role = "assistant",
+                    content = "",
+                    backendMode = backend.name,
+                    alternativesJson = AlternativeSwipeCodec.encodeAlternatives(listOf("")),
+                    activeAlternativeIndex = 0
+                )
+            )
+            repository.touchAiChatSession(sessionId)
+
+            val userMsg = ChatMessage(
+                id = userDbId,
+                role = ChatRole.USER,
+                text = text,
+                tokenCount = userTokCount,
+                attachments = pending
+            )
+            val assistantMsg = ChatMessage(
+                id = assistantDbId,
+                role = ChatRole.ASSISTANT,
+                text = "",
+                isStreaming = true,
+                backendMode = backend,
+                alternatives = listOf(""),
+                activeAlternativeIndex = 0,
+                statusNote = if (_webSearchEnabled.value && text.isNotBlank()) "Searching web…" else null
+            )
+            _chatMessages.update { it + userMsg + assistantMsg }
+
+            executeAssistantTurnSuspend(
+                sessionId = sessionId,
+                prompt = text,
+                priorHistory = priorHistory,
+                targetAssistantId = assistantDbId,
+                appendAlternative = false,
+                ready = ready,
+                attachments = pending
+            )
+        }
     }
 
     private fun streamAssistantTurn(
+        sessionId: String,
         prompt: String,
         priorHistory: List<Pair<String, String>>,
         targetAssistantId: Long,
         appendAlternative: Boolean,
+        attachments: List<ChatAttachment> = emptyList(),
         readyModel: ModelImportState.Ready? = _modelState.value as? ModelImportState.Ready
     ) {
         val ready = readyModel ?: return
+        _isChatStreaming.value = true
+        activeChatJob = viewModelScope.launch {
+            executeAssistantTurnSuspend(
+                sessionId = sessionId,
+                prompt = prompt,
+                priorHistory = priorHistory,
+                targetAssistantId = targetAssistantId,
+                appendAlternative = appendAlternative,
+                ready = ready,
+                attachments = attachments
+            )
+        }
+    }
+
+    private suspend fun executeAssistantTurnSuspend(
+        sessionId: String,
+        prompt: String,
+        priorHistory: List<Pair<String, String>>,
+        targetAssistantId: Long,
+        appendAlternative: Boolean,
+        ready: ModelImportState.Ready,
+        attachments: List<ChatAttachment> = emptyList()
+    ) {
         cancelInference()
         stopGpuAutoTune()
         stopCpuAutoTune()
@@ -1139,12 +1724,17 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
 
         val backend = _chatBackend.value
         val config = _tuningConfig.value
+        val useWebSearch = _webSearchEnabled.value && prompt.isNotBlank()
+        val useFrontierMode = _frontierModeEnabled.value
 
         val existingAlts: List<String>
         val existingMeta: List<SwipeMetric>
         val activeIndex: Int
         if (appendAlternative) {
-            val target = _chatMessages.value.firstOrNull { it.id == targetAssistantId } ?: return
+            val target = _chatMessages.value.firstOrNull { it.id == targetAssistantId } ?: run {
+                _isChatStreaming.value = false
+                return
+            }
             existingAlts = target.safeAlternatives + ""
             existingMeta = target.alternativeMetrics.toMutableList().apply {
                 while (size < existingAlts.size - 1) add(SwipeMetric())
@@ -1161,7 +1751,8 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
                             backendMode = backend,
                             alternatives = existingAlts,
                             activeAlternativeIndex = activeIndex,
-                            alternativeMetrics = existingMeta
+                            alternativeMetrics = existingMeta,
+                            statusNote = if (useWebSearch) "Searching web…" else null
                         )
                     } else m
                 }
@@ -1172,108 +1763,238 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
             activeIndex = 0
         }
 
-        _isChatStreaming.value = true
         _chatLoadingEngine.value = false
         _chatLiveStats.update { it.copy(liveDecodeTps = null, lastGeneratedTokens = 0) }
 
-        activeChatJob = viewModelScope.launch {
-            try {
-                runner.sendChatMessage(
-                    modelPath = ready.localPath,
-                    backendMode = backend,
-                    prompt = prompt,
-                    config = config,
-                    ownerKey = "temp_assistant",
-                    systemInstruction = "You are a helpful, clear, and concise on-device AI assistant.",
-                    initialHistory = priorHistory
-                ) { update ->
-                    _chatLoadingEngine.value = update.isLoadingEngine
-                    val nextCtxTokens = update.nativeContextTokens ?: update.promptTokens.coerceAtLeast(_chatLiveStats.value.promptTokens)
-                    val nextDecodeTps = update.decodeTps ?: _chatLiveStats.value.lastDecodeTps
-                    val bwGbps = nextDecodeTps?.takeIf { it > 0.0 }?.let { tps ->
-                        BandwidthMetrics.analyze(
-                            decodeTps = tps,
-                            contextTokensUsed = nextCtxTokens,
-                            config = config,
-                            majorFaultDelta = update.majorFaultDelta,
-                            swapMb = update.swapMb
-                        ).achievedGbps
-                    }
-                    _chatLiveStats.value = LiveTokenStats(
-                        liveDecodeTps = if (!update.done) update.decodeTps else null,
-                        lastDecodeTps = nextDecodeTps,
-                        lastGeneratedTokens = update.generatedTokens.coerceAtLeast(if (update.textSoFar.isEmpty()) 0 else AlternativeSwipeCodec.estimateTokens(update.textSoFar)),
-                        lastTtftMs = update.ttftMs ?: _chatLiveStats.value.lastTtftMs,
-                        promptTokens = nextCtxTokens,
-                        shiftedTurnCount = update.shiftedTurnCount,
-                        keptPrefixTokens = update.keptPrefixTokens,
-                        didReuseShiftAnchor = update.didReuseShiftAnchor,
-                        didCloneCheckpoint = update.didCloneCheckpoint,
-                        achievedBandwidthGbps = bwGbps,
-                        nativeContextTokens = update.nativeContextTokens ?: _chatLiveStats.value.nativeContextTokens,
-                        majorFaultDelta = if (update.done) update.majorFaultDelta else _chatLiveStats.value.majorFaultDelta,
-                        swapMb = if (update.done) update.swapMb else _chatLiveStats.value.swapMb
-                    )
-                    _chatMessages.update { list ->
-                        list.map { msg ->
-                            if (msg.id == targetAssistantId) {
-                                val nextAlts = msg.safeAlternatives.toMutableList()
-                                val safeIdx = activeIndex.coerceIn(0, nextAlts.lastIndex)
-                                nextAlts[safeIdx] = update.textSoFar
-                                val nextMeta = msg.alternativeMetrics.toMutableList().apply {
-                                    while (size < nextAlts.size) add(SwipeMetric())
-                                    this[safeIdx] = SwipeMetric(
-                                        backendMode = backend.name,
-                                        decodeTps = update.decodeTps ?: this[safeIdx].decodeTps,
-                                        prefillTps = update.prefillTps ?: this[safeIdx].prefillTps,
-                                        ttftMs = update.ttftMs ?: this[safeIdx].ttftMs,
-                                        tokenCount = update.generatedTokens.takeIf { it > 0 } ?: this[safeIdx].tokenCount
-                                    )
-                                }
-                                msg.copy(
-                                    text = update.textSoFar,
-                                    isStreaming = !update.done,
-                                    decodeTps = update.decodeTps ?: msg.decodeTps,
-                                    prefillTps = update.prefillTps ?: msg.prefillTps,
-                                    ttftMs = update.ttftMs ?: msg.ttftMs,
-                                    tokenCount = update.generatedTokens.takeIf { it > 0 } ?: msg.tokenCount,
-                                    alternatives = nextAlts,
-                                    activeAlternativeIndex = safeIdx,
-                                    alternativeMetrics = nextMeta
-                                )
-                            } else msg
-                        }
-                    }
+        var latestText = ""
+        var latestThinking = ""
+        var latestDecode: Double? = null
+        var latestPrefill: Double? = null
+        var latestTtft: Long? = null
+        var latestTokCount: Int? = null
+        var sources = emptyList<com.example.model.WebSourceRef>()
+        var evidencePrefix: String? = null
+        var statusNote: String? = null
+
+        try {
+            if (useWebSearch) {
+                val searchBudget = (config.maxContextTokens * 0.20).toInt().coerceIn(480, 920)
+                val bundle = MicroWebSearch.search(prompt, tokenBudget = searchBudget)
+                if (bundle.hasEvidence) {
+                    sources = bundle.sources
+                    evidencePrefix = bundle.contextBlock
+                    statusNote = "Web • ${bundle.sources.size} src • ${bundle.estimatedTokens} tok"
+                } else {
+                    val reason = bundle.errorMessage?.takeIf { it.isNotBlank() } ?: "no results"
+                    statusNote = "Web • $reason"
                 }
-            } catch (e: CancellationException) {
                 _chatMessages.update { list ->
-                    list.map { msg ->
-                        if (msg.id == targetAssistantId) {
-                            val stoppedText = msg.text.ifBlank { "Stopped." }
-                            val nextAlts = msg.safeAlternatives.toMutableList()
-                            if (activeIndex in nextAlts.indices) nextAlts[activeIndex] = stoppedText
-                            msg.copy(isStreaming = false, text = stoppedText, alternatives = nextAlts)
-                        } else msg
+                    list.map { m ->
+                        if (m.id == targetAssistantId) {
+                            m.copy(sources = sources, statusNote = statusNote)
+                        } else m
                     }
                 }
-                throw e
-            } catch (e: Exception) {
-                _chatMessages.update { list ->
-                    list.map { msg ->
-                        if (msg.id == targetAssistantId) {
-                            val errText = e.localizedMessage ?: "Failed to generate reply."
-                            val nextAlts = msg.safeAlternatives.toMutableList()
-                            if (activeIndex in nextAlts.indices) nextAlts[activeIndex] = errText
-                            msg.copy(isStreaming = false, isError = true, text = errText, alternatives = nextAlts)
-                        } else msg
-                    }
-                }
-            } finally {
-                _isChatStreaming.value = false
-                _chatLoadingEngine.value = false
-                _chatLiveStats.update { it.copy(liveDecodeTps = null) }
-                _isEngineWarm.value = runner.isEngineWarm()
             }
+
+            val turnPlan = FrontierPromptOptimizer.buildTurnPlan(
+                prompt = prompt,
+                hasWebEvidence = !evidencePrefix.isNullOrBlank(),
+                frontierModeEnabled = useFrontierMode,
+                baseConfig = config
+            )
+            if (statusNote == null && useFrontierMode && prompt.isNotBlank()) {
+                statusNote = "Smart • ${FrontierPromptOptimizer.formatCompactIntentHint(turnPlan.intent)}"
+                _chatMessages.update { list ->
+                    list.map { m ->
+                        if (m.id == targetAssistantId) m.copy(statusNote = statusNote) else m
+                    }
+                }
+            }
+
+            runner.sendChatMessage(
+                modelPath = ready.localPath,
+                backendMode = backend,
+                prompt = prompt,
+                config = config,
+                ownerKey = "ai_chat_$sessionId",
+                systemInstruction = turnPlan.systemInstruction,
+                initialHistory = priorHistory,
+                samplerOverride = turnPlan.samplerOverride,
+                ephemeralPrefix = evidencePrefix,
+                attachments = attachments
+            ) { update ->
+                _chatLoadingEngine.value = update.isLoadingEngine
+                latestText = update.textSoFar
+                if (update.thinkingSoFar.isNotBlank()) latestThinking = update.thinkingSoFar
+                latestDecode = update.decodeTps ?: latestDecode
+                latestPrefill = update.prefillTps ?: latestPrefill
+                latestTtft = update.ttftMs ?: latestTtft
+                val estGen = update.generatedTokens.takeIf { it > 0 }
+                    ?: if (update.textSoFar.isEmpty()) 0 else AlternativeSwipeCodec.estimateTokens(update.textSoFar)
+                latestTokCount = estGen.takeIf { it > 0 } ?: latestTokCount
+
+                val nextCtxTokens = update.nativeContextTokens ?: update.promptTokens.coerceAtLeast(_chatLiveStats.value.promptTokens)
+                val nextDecodeTps = update.decodeTps ?: _chatLiveStats.value.lastDecodeTps
+                val bwGbps = nextDecodeTps?.takeIf { it > 0.0 }?.let { tps ->
+                    BandwidthMetrics.analyze(
+                        decodeTps = tps,
+                        contextTokensUsed = nextCtxTokens,
+                        config = config,
+                        majorFaultDelta = update.majorFaultDelta,
+                        swapMb = update.swapMb
+                    ).achievedGbps
+                }
+                _chatLiveStats.value = LiveTokenStats(
+                    liveDecodeTps = if (!update.done) update.decodeTps else null,
+                    lastDecodeTps = nextDecodeTps,
+                    lastGeneratedTokens = estGen,
+                    lastTtftMs = update.ttftMs ?: _chatLiveStats.value.lastTtftMs,
+                    promptTokens = nextCtxTokens,
+                    shiftedTurnCount = update.shiftedTurnCount,
+                    keptPrefixTokens = update.keptPrefixTokens,
+                    didReuseShiftAnchor = update.didReuseShiftAnchor,
+                    didCloneCheckpoint = update.didCloneCheckpoint,
+                    achievedBandwidthGbps = bwGbps,
+                    nativeContextTokens = update.nativeContextTokens ?: _chatLiveStats.value.nativeContextTokens,
+                    majorFaultDelta = if (update.done) update.majorFaultDelta else _chatLiveStats.value.majorFaultDelta,
+                    swapMb = if (update.done) update.swapMb else _chatLiveStats.value.swapMb
+                )
+                _chatMessages.update { list ->
+                    list.map { msg ->
+                        if (msg.id == targetAssistantId) {
+                            val nextAlts = msg.safeAlternatives.toMutableList()
+                            val safeIdx = activeIndex.coerceIn(0, nextAlts.lastIndex)
+                            nextAlts[safeIdx] = update.textSoFar
+                            val nextMeta = msg.alternativeMetrics.toMutableList().apply {
+                                while (size < nextAlts.size) add(SwipeMetric())
+                                this[safeIdx] = SwipeMetric(
+                                    backendMode = backend.name,
+                                    decodeTps = update.decodeTps ?: this[safeIdx].decodeTps,
+                                    prefillTps = update.prefillTps ?: this[safeIdx].prefillTps,
+                                    ttftMs = update.ttftMs ?: this[safeIdx].ttftMs,
+                                    tokenCount = update.generatedTokens.takeIf { it > 0 } ?: this[safeIdx].tokenCount
+                                )
+                            }
+                            msg.copy(
+                                text = update.textSoFar,
+                                isStreaming = !update.done,
+                                decodeTps = update.decodeTps ?: msg.decodeTps,
+                                prefillTps = update.prefillTps ?: msg.prefillTps,
+                                ttftMs = update.ttftMs ?: msg.ttftMs,
+                                tokenCount = update.generatedTokens.takeIf { it > 0 } ?: msg.tokenCount,
+                                alternatives = nextAlts,
+                                activeAlternativeIndex = safeIdx,
+                                alternativeMetrics = nextMeta,
+                                sources = sources,
+                                statusNote = statusNote,
+                                thinkingText = update.thinkingSoFar.takeIf { it.isNotBlank() } ?: msg.thinkingText,
+                                isThinking = !update.done && update.isThinking
+                            )
+                        } else msg
+                    }
+                }
+            }
+
+            val finalAlts = existingAlts.toMutableList().apply {
+                if (activeIndex in indices) this[activeIndex] = latestText
+            }
+            val finalMeta = existingMeta.toMutableList().apply {
+                while (size < finalAlts.size) add(SwipeMetric())
+                this[activeIndex] = SwipeMetric(
+                    backendMode = backend.name,
+                    decodeTps = latestDecode,
+                    prefillTps = latestPrefill,
+                    ttftMs = latestTtft,
+                    tokenCount = latestTokCount
+                )
+            }
+            repository.updateAiChatMessageFull(
+                id = targetAssistantId,
+                content = latestText,
+                backendMode = backend.name,
+                decodeTps = latestDecode,
+                prefillTps = latestPrefill,
+                ttftMs = latestTtft,
+                tokenCount = latestTokCount,
+                isError = false,
+                alternatives = finalAlts,
+                activeIndex = activeIndex,
+                metrics = finalMeta,
+                sources = sources,
+                thinkingText = latestThinking.takeIf { it.isNotBlank() }
+            )
+            repository.touchAiChatSession(sessionId)
+        } catch (e: CancellationException) {
+            val stoppedText = latestText.ifBlank { "Stopped." }
+            _chatMessages.update { list ->
+                list.map { msg ->
+                    if (msg.id == targetAssistantId) {
+                        val nextAlts = msg.safeAlternatives.toMutableList()
+                        if (activeIndex in nextAlts.indices) nextAlts[activeIndex] = stoppedText
+                        msg.copy(
+                            isStreaming = false,
+                            isThinking = false,
+                            text = stoppedText,
+                            alternatives = nextAlts,
+                            sources = sources,
+                            thinkingText = latestThinking.takeIf { it.isNotBlank() }
+                        )
+                    } else msg
+                }
+            }
+            val finalAlts = existingAlts.toMutableList().apply {
+                if (activeIndex in indices) this[activeIndex] = stoppedText
+            }
+            repository.updateAiChatMessageFull(
+                id = targetAssistantId,
+                content = stoppedText,
+                backendMode = backend.name,
+                decodeTps = latestDecode,
+                prefillTps = latestPrefill,
+                ttftMs = latestTtft,
+                tokenCount = latestTokCount,
+                isError = false,
+                alternatives = finalAlts,
+                activeIndex = activeIndex,
+                metrics = existingMeta,
+                sources = sources,
+                thinkingText = latestThinking.takeIf { it.isNotBlank() }
+            )
+            throw e
+        } catch (e: Exception) {
+            val errText = e.localizedMessage ?: "Failed to generate reply."
+            _chatMessages.update { list ->
+                list.map { msg ->
+                    if (msg.id == targetAssistantId) {
+                        val nextAlts = msg.safeAlternatives.toMutableList()
+                        if (activeIndex in nextAlts.indices) nextAlts[activeIndex] = errText
+                        msg.copy(isStreaming = false, isError = true, text = errText, alternatives = nextAlts, sources = sources)
+                    } else msg
+                }
+            }
+            val finalAlts = existingAlts.toMutableList().apply {
+                if (activeIndex in indices) this[activeIndex] = errText
+            }
+            repository.updateAiChatMessageFull(
+                id = targetAssistantId,
+                content = errText,
+                backendMode = backend.name,
+                decodeTps = null,
+                prefillTps = null,
+                ttftMs = null,
+                tokenCount = null,
+                isError = true,
+                alternatives = finalAlts,
+                activeIndex = activeIndex,
+                metrics = existingMeta,
+                sources = sources
+            )
+        } finally {
+            _isChatStreaming.value = false
+            _chatLoadingEngine.value = false
+            _chatLiveStats.update { it.copy(liveDecodeTps = null) }
+            _isEngineWarm.value = runner.isEngineWarm()
         }
     }
 
@@ -1353,6 +2074,7 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
     fun openCharacterChat(characterId: String) {
         _activeCharacterId.value = characterId
         _characterChatDraft.value = ""
+        _characterPendingAttachments.value = emptyList()
         viewModelScope.launch {
             val sessionId = ensureActiveSession(characterId)
             _activeSessionId.value = sessionId
@@ -1372,6 +2094,7 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
     fun closeCharacterChat() {
         _activeCharacterId.value = null
         _activeSessionId.value = null
+        _characterPendingAttachments.value = emptyList()
     }
 
     fun createNewCharacterSession(characterId: String, title: String? = null, onCreated: (String) -> Unit = {}) {
@@ -1579,6 +2302,7 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
         temperatureOverride: Float?,
         topPOverride: Float?,
         topKOverride: Int?,
+        enableFileSending: Boolean = false,
         onSaved: (String) -> Unit = {}
     ) {
         val cleanName = name.trim()
@@ -1616,13 +2340,36 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
                 temperatureOverride = temperatureOverride?.coerceIn(0f, 2f),
                 topPOverride = topPOverride?.coerceIn(0.1f, 1f),
                 topKOverride = topKOverride?.coerceIn(1, 128),
+                rpBoostEnabledOverride = prev?.rpBoostEnabledOverride,
+                rpBoostStyleOverride = prev?.rpBoostStyleOverride,
+                rpAntiSlopOverride = prev?.rpAntiSlopOverride,
+                rpCreativeSamplerOverride = prev?.rpCreativeSamplerOverride,
+                rpSceneGroundingOverride = prev?.rpSceneGroundingOverride,
                 activeSessionId = prev?.activeSessionId,
+                enableFileSending = enableFileSending,
+                voicePresetId = prev?.voicePresetId,
+                voicePitchOverride = prev?.voicePitchOverride,
+                voiceRateOverride = prev?.voiceRateOverride,
+                voiceNameOverride = prev?.voiceNameOverride,
+                callSkipActions = prev?.callSkipActions ?: true,
                 createdAtMs = prev?.createdAtMs ?: now,
                 updatedAtMs = now,
                 lastChattedAtMs = prev?.lastChattedAtMs ?: 0L
             )
             repository.saveCharacter(entity)
+            if (!enableFileSending && _activeCharacterId.value == id) {
+                _characterPendingAttachments.value = emptyList()
+            }
             onSaved(id)
+        }
+    }
+
+    fun updateCharacterFileSending(characterId: String, enabled: Boolean) {
+        viewModelScope.launch {
+            repository.updateCharacterFileSending(characterId, enabled)
+            if (!enabled && _activeCharacterId.value == characterId) {
+                _characterPendingAttachments.value = emptyList()
+            }
         }
     }
 
@@ -1723,6 +2470,39 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun updateCharacterRoleplayBoost(
+        characterId: String,
+        enabled: Boolean,
+        style: RoleplayBoostStyle,
+        sceneGrounding: Boolean,
+        antiSlop: Boolean,
+        creativeSampler: Boolean
+    ) {
+        viewModelScope.launch {
+            repository.updateCharacterRoleplayBoost(
+                characterId = characterId,
+                enabled = enabled,
+                style = style,
+                sceneGrounding = sceneGrounding,
+                antiSlop = antiSlop,
+                creativeSampler = creativeSampler
+            )
+        }
+    }
+
+    fun resetCharacterRoleplayBoost(characterId: String) {
+        viewModelScope.launch {
+            repository.updateCharacterRoleplayBoost(
+                characterId = characterId,
+                enabled = null,
+                style = null,
+                sceneGrounding = null,
+                antiSlop = null,
+                creativeSampler = null
+            )
+        }
+    }
+
     fun editCharacterMessage(msg: CharacterMessageEntity, newContent: String) {
         val clean = newContent.trim()
         if (clean.isEmpty()) return
@@ -1756,7 +2536,9 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
         val characterId = _activeCharacterId.value ?: return
         val ready = _modelState.value as? ModelImportState.Ready ?: return
         val text = (overrideText ?: _characterChatDraft.value).trim()
-        if (text.isEmpty() || _generatingCharacterId.value == characterId) return
+        val allowFiles = characters.value.firstOrNull { it.id == characterId }?.enableFileSending == true
+        val pending = if (overrideText == null && allowFiles) _characterPendingAttachments.value else emptyList()
+        if ((text.isEmpty() && pending.isEmpty()) || _generatingCharacterId.value == characterId) return
 
         cancelInference()
         stopGpuAutoTune()
@@ -1765,7 +2547,10 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
         if (_generatingCharacterId.value != null && _generatingCharacterId.value != characterId) {
             stopCharacterChat()
         }
-        _characterChatDraft.value = ""
+        if (overrideText == null) {
+            _characterChatDraft.value = ""
+            if (pending.isNotEmpty()) _characterPendingAttachments.value = emptyList()
+        }
 
         _generatingCharacterId.value = characterId
         _isCharacterChatStreaming.value = true
@@ -1783,6 +2568,7 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
                 }
                 return@launch
             }
+            val effectiveAttachments = if (card.enableFileSending) pending else emptyList()
             val session = repository.getSessionById(sessionId)
             val existingMsgs = repository.getSessionMessages(characterId, sessionId)
             val priorHistory = existingMsgs
@@ -1793,8 +2579,9 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
                 .map { it.role to it.content }
 
             // Auto-title fresh chats on first user turn
+            val titleSource = text.ifBlank { AttachmentCodec.compactSummaryTag(effectiveAttachments) }
             if (existingMsgs.none { it.role == "user" }) {
-                repository.renameSession(sessionId, AlternativeSwipeCodec.buildSessionTitle(text))
+                repository.renameSession(sessionId, AlternativeSwipeCodec.buildSessionTitle(titleSource))
             }
 
             repository.addCharacterMessage(
@@ -1803,7 +2590,8 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
                     sessionId = sessionId,
                     role = "user",
                     content = text,
-                    tokenCount = AlternativeSwipeCodec.estimateTokens(text)
+                    tokenCount = AlternativeSwipeCodec.estimateTokens(titleSource),
+                    attachmentsJson = AttachmentCodec.encode(effectiveAttachments)
                 )
             )
             val backend = _chatBackend.value
@@ -1821,12 +2609,17 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
             repository.touchSession(sessionId)
             repository.touchCharacter(characterId)
 
+            val resolvedRp = resolveEffectiveRoleplayBoost(card, _tuningConfig.value)
             val sysPrompt = CharacterCardCodec.buildSystemPrompt(
                 card = card,
                 userName = _userPersonaName.value,
                 userPersonaDescription = _userPersonaDescription.value,
                 memoryNote = session?.memoryNote.orEmpty(),
-                pinnedMessages = pinnedPairs
+                pinnedMessages = pinnedPairs,
+                rpBoostEnabled = resolvedRp.enabled,
+                rpBoostStyle = resolvedRp.style,
+                rpSceneGrounding = resolvedRp.sceneGrounding,
+                rpAntiSlop = resolvedRp.antiSlop
             )
 
             streamIntoCharacterMessage(
@@ -1841,7 +2634,8 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
                 basePrefixText = "",
                 prompt = text,
                 sysPrompt = sysPrompt,
-                priorHistory = priorHistory
+                priorHistory = priorHistory,
+                attachments = effectiveAttachments
             )
         }
     }
@@ -1876,7 +2670,9 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
                 _isCharacterChatStreaming.value = false
                 return@launch
             }
-            val prompt = msgs[lastUserIdx].content
+            val lastUserMsg = msgs[lastUserIdx]
+            val prompt = lastUserMsg.content
+            val retryAttachments = if (card.enableFileSending) lastUserMsg.attachmentsList else emptyList()
             val priorHistory = msgs.take(lastUserIdx)
                 .filter { !it.isError && it.content.isNotBlank() }
                 .map { it.role to it.content }
@@ -1914,12 +2710,17 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
                 )
             }
 
+            val resolvedRp = resolveEffectiveRoleplayBoost(card, _tuningConfig.value)
             val sysPrompt = CharacterCardCodec.buildSystemPrompt(
                 card = card,
                 userName = _userPersonaName.value,
                 userPersonaDescription = _userPersonaDescription.value,
                 memoryNote = session?.memoryNote.orEmpty(),
-                pinnedMessages = pinnedPairs
+                pinnedMessages = pinnedPairs,
+                rpBoostEnabled = resolvedRp.enabled,
+                rpBoostStyle = resolvedRp.style,
+                rpSceneGrounding = resolvedRp.sceneGrounding,
+                rpAntiSlop = resolvedRp.antiSlop
             )
 
             streamIntoCharacterMessage(
@@ -1934,7 +2735,8 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
                 basePrefixText = "",
                 prompt = prompt,
                 sysPrompt = sysPrompt,
-                priorHistory = priorHistory
+                priorHistory = priorHistory,
+                attachments = retryAttachments
             )
         }
     }
@@ -1979,12 +2781,17 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
                 .filter { it.isPinned && !it.isError && it.content.isNotBlank() }
                 .map { it.role to it.content }
 
+            val resolvedRp = resolveEffectiveRoleplayBoost(card, _tuningConfig.value)
             val sysPrompt = CharacterCardCodec.buildSystemPrompt(
                 card = card,
                 userName = _userPersonaName.value,
                 userPersonaDescription = _userPersonaDescription.value,
                 memoryNote = session?.memoryNote.orEmpty(),
-                pinnedMessages = pinnedPairs
+                pinnedMessages = pinnedPairs,
+                rpBoostEnabled = resolvedRp.enabled,
+                rpBoostStyle = resolvedRp.style,
+                rpSceneGrounding = resolvedRp.sceneGrounding,
+                rpAntiSlop = resolvedRp.antiSlop
             )
             val alts = lastAssistant.alternativesList
             val activeIdx = lastAssistant.safeActiveIndex
@@ -2018,10 +2825,11 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
         basePrefixText: String,
         prompt: String,
         sysPrompt: String,
-        priorHistory: List<Pair<String, String>>
+        priorHistory: List<Pair<String, String>>,
+        attachments: List<ChatAttachment> = emptyList()
     ) {
         val backend = _chatBackend.value
-        val config = _tuningConfig.value
+        val config = resolveEffectiveRoleplayBoost(card, _tuningConfig.value).applyTo(_tuningConfig.value)
         val persistMutex = Mutex()
         var lastPersistNs = 0L
         var writeSeq = 0L
@@ -2031,6 +2839,7 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
         var latestPrefill: Double? = null
         var latestTtft: Long? = null
         var latestTokCount: Int? = null
+        var latestThinking = ""
         val altsMutable = existingAlts.toMutableList()
         val safeIdx = activeIndex.coerceIn(0, altsMutable.lastIndex)
         val metaMutable = existingMetrics.toMutableList().apply {
@@ -2044,7 +2853,8 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
             prefill: Double?,
             ttft: Long?,
             tokens: Int?,
-            isError: Boolean = false
+            isError: Boolean = false,
+            thinking: String? = null
         ) {
             persistMutex.withLock {
                 if (seq < lastWrittenSeq) return@withLock
@@ -2068,7 +2878,8 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
                     isError = isError,
                     alternatives = altsMutable.toList(),
                     activeIndex = safeIdx,
-                    metrics = metaMutable.toList()
+                    metrics = metaMutable.toList(),
+                    thinkingText = thinking?.takeIf { it.isNotBlank() }
                 )
             }
         }
@@ -2086,10 +2897,13 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
                 initialHistory = priorHistory,
                 temperatureOverride = card.temperatureOverride,
                 topPOverride = card.topPOverride,
-                topKOverride = card.topKOverride
+                topKOverride = card.topKOverride,
+                isRoleplayMode = true,
+                attachments = attachments
             ) { update ->
                 _characterChatLoadingEngine.value = update.isLoadingEngine
                 latestText = if (basePrefixText.isNotEmpty()) basePrefixText + update.textSoFar else update.textSoFar
+                if (update.thinkingSoFar.isNotBlank()) latestThinking = update.thinkingSoFar
                 latestDecode = update.decodeTps ?: latestDecode
                 latestPrefill = update.prefillTps ?: latestPrefill
                 latestTtft = update.ttftMs ?: latestTtft
@@ -2132,15 +2946,16 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
                     val snapPrefill = latestPrefill
                     val snapTtft = latestTtft
                     val snapTok = latestTokCount
+                    val snapThinking = latestThinking
                     viewModelScope.launch {
-                        persistSnapshot(seq, snapText, snapDecode, snapPrefill, snapTtft, snapTok)
+                        persistSnapshot(seq, snapText, snapDecode, snapPrefill, snapTtft, snapTok, thinking = snapThinking)
                     }
                 }
             }
-            persistSnapshot(++writeSeq, latestText, latestDecode, latestPrefill, latestTtft, latestTokCount)
+            persistSnapshot(++writeSeq, latestText, latestDecode, latestPrefill, latestTtft, latestTokCount, thinking = latestThinking)
             repository.touchSession(sessionId)
         } catch (e: CancellationException) {
-            persistSnapshot(++writeSeq, latestText.ifBlank { "Stopped." }, latestDecode, latestPrefill, latestTtft, latestTokCount)
+            persistSnapshot(++writeSeq, latestText.ifBlank { "Stopped." }, latestDecode, latestPrefill, latestTtft, latestTokCount, thinking = latestThinking)
             throw e
         } catch (e: Exception) {
             persistSnapshot(
@@ -2226,6 +3041,813 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
         )
     }
 
+    // -------------------------------------------------------------------------
+    // Multimodal Attachments (Images, Audio, Documents/PDFs)
+    // -------------------------------------------------------------------------
+
+    fun setImageMaxEdgePx(px: Int) {
+        val clamped = px.coerceIn(256, 2048)
+        _imageMaxEdgePx.value = clamped
+        settingsStore.saveImageMaxEdgePx(clamped)
+    }
+
+    fun removeChatPendingAttachment(id: String) {
+        _chatPendingAttachments.update { list -> list.filterNot { it.id == id } }
+    }
+
+    fun removeCharacterPendingAttachment(id: String) {
+        _characterPendingAttachments.update { list -> list.filterNot { it.id == id } }
+    }
+
+    fun attachImageToChat(uri: Uri, onError: (String) -> Unit = {}) {
+        viewModelScope.launch {
+            _isProcessingAttachment.value = true
+            runCatching {
+                AttachmentProcessor.processImage(getApplication(), uri, _imageMaxEdgePx.value)
+            }.onSuccess { att ->
+                _chatPendingAttachments.update { (it + att).takeLast(6) }
+            }.onFailure { err ->
+                onError(err.localizedMessage ?: "Failed to attach image.")
+            }
+            _isProcessingAttachment.value = false
+        }
+    }
+
+    fun attachAudioToChat(uri: Uri, onError: (String) -> Unit = {}) {
+        viewModelScope.launch {
+            _isProcessingAttachment.value = true
+            runCatching {
+                AttachmentProcessor.processAudio(getApplication(), uri)
+            }.onSuccess { att ->
+                _chatPendingAttachments.update { (it + att).takeLast(6) }
+            }.onFailure { err ->
+                onError(err.localizedMessage ?: "Failed to attach audio.")
+            }
+            _isProcessingAttachment.value = false
+        }
+    }
+
+    fun attachDocumentToChat(uri: Uri, onError: (String) -> Unit = {}) {
+        viewModelScope.launch {
+            _isProcessingAttachment.value = true
+            runCatching {
+                AttachmentProcessor.processDocument(getApplication(), uri, _imageMaxEdgePx.value)
+            }.onSuccess { items ->
+                _chatPendingAttachments.update { (it + items).takeLast(6) }
+            }.onFailure { err ->
+                onError(err.localizedMessage ?: "Failed to attach file.")
+            }
+            _isProcessingAttachment.value = false
+        }
+    }
+
+    fun attachImageToCharacter(uri: Uri, onError: (String) -> Unit = {}) {
+        viewModelScope.launch {
+            _isProcessingAttachment.value = true
+            runCatching {
+                AttachmentProcessor.processImage(getApplication(), uri, _imageMaxEdgePx.value)
+            }.onSuccess { att ->
+                _characterPendingAttachments.update { (it + att).takeLast(6) }
+            }.onFailure { err ->
+                onError(err.localizedMessage ?: "Failed to attach image.")
+            }
+            _isProcessingAttachment.value = false
+        }
+    }
+
+    fun attachAudioToCharacter(uri: Uri, onError: (String) -> Unit = {}) {
+        viewModelScope.launch {
+            _isProcessingAttachment.value = true
+            runCatching {
+                AttachmentProcessor.processAudio(getApplication(), uri)
+            }.onSuccess { att ->
+                _characterPendingAttachments.update { (it + att).takeLast(6) }
+            }.onFailure { err ->
+                onError(err.localizedMessage ?: "Failed to attach audio.")
+            }
+            _isProcessingAttachment.value = false
+        }
+    }
+
+    fun attachDocumentToCharacter(uri: Uri, onError: (String) -> Unit = {}) {
+        viewModelScope.launch {
+            _isProcessingAttachment.value = true
+            runCatching {
+                AttachmentProcessor.processDocument(getApplication(), uri, _imageMaxEdgePx.value)
+            }.onSuccess { items ->
+                _characterPendingAttachments.update { (it + items).takeLast(6) }
+            }.onFailure { err ->
+                onError(err.localizedMessage ?: "Failed to attach file.")
+            }
+            _isProcessingAttachment.value = false
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Live Chunked Transcribe
+    // -------------------------------------------------------------------------
+
+    fun setTranscribeEngineMode(mode: TranscribeEngineMode) {
+        _transcribeEngineMode.value = mode
+        settingsStore.saveTranscribeEngineMode(mode)
+    }
+
+    fun setTranscribeRecordMode(mode: TranscribeRecordMode) {
+        _transcribeRecordMode.value = mode
+        settingsStore.saveTranscribeRecordMode(mode)
+    }
+
+    fun setTranscribeNoiseGate(enabled: Boolean) {
+        _transcribeNoiseGate.value = enabled
+        settingsStore.saveTranscribeNoiseGateEnabled(enabled)
+    }
+
+    fun setTranscribeMaxChunkSec(sec: Int) {
+        val clamped = sec.coerceIn(6, 30)
+        _transcribeMaxChunkSec.value = clamped
+        settingsStore.saveTranscribeMaxChunkSec(clamped)
+    }
+
+    private fun resolveTranscribeModelPath(): String? {
+        val custom = _listeningModelPath.value?.takeIf { File(it).exists() }
+        if (custom != null) return custom
+        return (_modelState.value as? ModelImportState.Ready)?.localPath
+    }
+
+    fun startTranscribing() {
+        val mode = _transcribeEngineMode.value
+        if (mode == TranscribeEngineMode.CHUNK_EXACT) {
+            cancelInference()
+            stopGpuAutoTune()
+            stopCpuAutoTune()
+            stopChat()
+            stopCharacterChat()
+        }
+        transcriber.start(
+            engineMode = mode,
+            noiseGateEnabled = _transcribeNoiseGate.value,
+            maxChunkSec = _transcribeMaxChunkSec.value,
+            modelPath = resolveTranscribeModelPath(),
+            backendMode = _chatBackend.value,
+            tuningConfig = _tuningConfig.value
+        )
+    }
+
+    fun stopTranscribing() {
+        transcriber.stop()
+    }
+
+    fun retryTranscribeChunk(chunkIndex: Int) {
+        transcriber.retryChunk(
+            chunkIndex = chunkIndex,
+            modelPath = resolveTranscribeModelPath(),
+            backendMode = _chatBackend.value,
+            tuningConfig = _tuningConfig.value
+        )
+    }
+
+    fun clearTranscript() {
+        transcriber.clearAll()
+    }
+
+    fun toggleTranscribeCleanUp() {
+        transcriber.toggleCleanUp()
+    }
+
+    fun polishTranscriptWithModel() {
+        val modelPath = resolveTranscribeModelPath() ?: return
+        cancelInference()
+        stopGpuAutoTune()
+        stopCpuAutoTune()
+        stopChat()
+        stopCharacterChat()
+        transcriber.polishWithModel(
+            modelPath = modelPath,
+            backendMode = _chatBackend.value,
+            tuningConfig = _tuningConfig.value
+        )
+    }
+
+    fun hasModelForTranscribePolish(): Boolean = resolveTranscribeModelPath() != null
+
+    /**
+     * Immediately sends a transcript in Temporary/AI Chat mode and triggers an AI response.
+     * Returns true if generation started immediately, or false if no model is loaded (draft kept).
+     */
+    fun sendTranscriptToChatAndRespond(transcript: String): Boolean {
+        val clean = transcript.trim()
+        if (clean.isEmpty()) return false
+        val ready = _modelState.value as? ModelImportState.Ready
+        return if (ready != null) {
+            if (_isChatStreaming.value) stopChat()
+            sendChatMessage(overrideText = clean)
+            true
+        } else {
+            val existingDraft = _chatDraft.value.trim()
+            _chatDraft.value = if (existingDraft.isEmpty()) clean else "$existingDraft\n$clean"
+            false
+        }
+    }
+
+    fun ensureVoiceTtsReady() {
+        voiceCall.ensureTtsInitialized()
+    }
+
+    fun setCallBargeInEnabled(enabled: Boolean) {
+        _callBargeInEnabled.value = enabled
+        settingsStore.saveCallBargeInEnabled(enabled)
+        voiceCall.updateRuntimeOptions(bargeIn = enabled, fillerCue = _callFillerEnabled.value)
+    }
+
+    fun setCallFillerEnabled(enabled: Boolean) {
+        _callFillerEnabled.value = enabled
+        settingsStore.saveCallFillerEnabled(enabled)
+        voiceCall.updateRuntimeOptions(bargeIn = _callBargeInEnabled.value, fillerCue = enabled)
+    }
+
+    fun setCallShowCaptions(show: Boolean) {
+        _callShowCaptions.value = show
+        settingsStore.saveCallShowCaptions(show)
+    }
+
+    fun saveTempCallVoice(settings: CallVoiceSettings) {
+        val clean = CallVoiceSettings.standardTempDefault(
+            pitch = settings.safePitch,
+            rate = settings.safeRate,
+            voiceName = settings.voiceName
+        )
+        _tempCallVoice.value = clean
+        settingsStore.saveTempCallPitch(clean.safePitch)
+        settingsStore.saveTempCallRate(clean.safeRate)
+        settingsStore.saveTempCallVoiceName(clean.voiceName)
+        if (voiceCall.state.value.target is CallTarget.TempChat) {
+            voiceCall.applyVoiceSettings(clean)
+        }
+    }
+
+    fun saveCharacterCallVoice(characterId: String, settings: CallVoiceSettings) {
+        viewModelScope.launch {
+            repository.updateCharacterVoiceSettings(
+                id = characterId,
+                presetId = settings.preset?.id,
+                pitch = settings.safePitch,
+                rate = settings.safeRate,
+                voiceName = settings.voiceName,
+                skipActions = settings.skipActions
+            )
+            val target = voiceCall.state.value.target
+            if (target is CallTarget.Character && target.cardId == characterId) {
+                voiceCall.applyVoiceSettings(settings.copy(isStandardTts = false))
+            }
+        }
+    }
+
+    fun previewCallVoice(settings: CallVoiceSettings, speakerName: String? = null) {
+        val sample = if (speakerName.isNullOrBlank()) {
+            "Hey, I'm ready to chat."
+        } else {
+            "Hey, it's $speakerName. Ready to talk."
+        }
+        voiceCall.previewVoice(settings, sample)
+    }
+
+    fun stopVoicePreview() {
+        voiceCall.stopPreview()
+    }
+
+    fun ensureVoiceTtsInitialized() {
+        voiceCall.ensureTtsInitialized()
+    }
+
+    fun clearVoicePreviewError() {
+        voiceCall.clearErrorMessage()
+    }
+
+    fun downloadNeuralVoicePack(target: KokoroPackVariant = KokoroPackVariant.KITTEN_NANO_V0_8) {
+        voiceCall.neuralModelManager.startDownload(target)
+    }
+
+    fun importNeuralVoicePack(uri: Uri) {
+        voiceCall.neuralModelManager.importFromUri(uri)
+    }
+
+    fun cancelNeuralVoicePackTask() {
+        voiceCall.neuralModelManager.cancelActiveTask()
+    }
+
+    fun deleteNeuralVoicePack() {
+        voiceCall.neuralModelManager.deletePack {
+            voiceCall.unloadNeuralEngine()
+        }
+    }
+
+    fun refreshNeuralVoicePack() {
+        voiceCall.neuralModelManager.refreshInstalledState()
+        voiceCall.refreshActiveEngineLabel()
+    }
+
+    fun startTempVoiceCall(onError: (String) -> Unit = {}) {
+        val ready = _modelState.value as? ModelImportState.Ready
+        if (ready == null) {
+            onError("Load a Gemma 4 .litertlm model before starting a call.")
+            return
+        }
+        cancelInference()
+        stopGpuAutoTune()
+        stopCpuAutoTune()
+        stopChat()
+        stopCharacterChat()
+
+        voiceCall.startCall(
+            target = CallTarget.TempChat,
+            voiceSettings = _tempCallVoice.value,
+            bargeIn = _callBargeInEnabled.value,
+            fillerCue = _callFillerEnabled.value
+        ) { userText, maxOutputTokens, onDelta, onTtft ->
+            executeTempCallTurn(ready, userText, maxOutputTokens, onDelta, onTtft)
+        }
+    }
+
+    fun startCharacterVoiceCall(card: CharacterCardEntity, onError: (String) -> Unit = {}) {
+        val ready = _modelState.value as? ModelImportState.Ready
+        if (ready == null) {
+            onError("Load a Gemma 4 .litertlm model before calling ${card.name}.")
+            return
+        }
+        cancelInference()
+        stopGpuAutoTune()
+        stopCpuAutoTune()
+        stopChat()
+        stopCharacterChat()
+
+        val voiceSettings = CallVoiceSettings.forCharacter(card)
+        voiceCall.startCall(
+            target = CallTarget.Character(card.id, card.name, card.avatarPath),
+            voiceSettings = voiceSettings,
+            bargeIn = _callBargeInEnabled.value,
+            fillerCue = _callFillerEnabled.value
+        ) { userText, maxOutputTokens, onDelta, onTtft ->
+            executeCharacterCallTurn(ready, card.id, userText, maxOutputTokens, onDelta, onTtft)
+        }
+    }
+
+    fun endVoiceCall() {
+        voiceCall.endCall()
+    }
+
+    fun toggleCallMute() {
+        voiceCall.toggleMute()
+    }
+
+    fun interruptVoiceCall() {
+        voiceCall.interruptAndListen()
+    }
+
+    private suspend fun executeTempCallTurn(
+        ready: ModelImportState.Ready,
+        userText: String,
+        maxOutputTokens: Int,
+        onDelta: (String) -> Unit,
+        onTtft: (Long) -> Unit
+    ): CallTurnResult {
+        val backend = _chatBackend.value
+        val config = _tuningConfig.value.copy(enableThinking = false)
+        val priorHistory = _chatMessages.value
+            .filter { !it.isError && it.text.isNotBlank() && !it.isStreaming }
+            .map { (if (it.role == ChatRole.ASSISTANT) "assistant" else "user") to it.text }
+
+        val sessionId = ensureActiveAiSession(initialTitle = WebSourceCodec.autoTitleFromPrompt(userText))
+        if (priorHistory.isEmpty()) {
+            repository.renameAiChatSession(sessionId, WebSourceCodec.autoTitleFromPrompt(userText))
+        }
+        val userTokCount = AlternativeSwipeCodec.estimateTokens(userText)
+        val userDbId = repository.addAiChatMessage(
+            AiChatMessageEntity(
+                sessionId = sessionId,
+                role = "user",
+                content = userText,
+                tokenCount = userTokCount
+            )
+        )
+        val assistantDbId = repository.addAiChatMessage(
+            AiChatMessageEntity(
+                sessionId = sessionId,
+                role = "assistant",
+                content = "",
+                backendMode = backend.name,
+                alternativesJson = AlternativeSwipeCodec.encodeAlternatives(listOf("")),
+                activeAlternativeIndex = 0
+            )
+        )
+        repository.touchAiChatSession(sessionId)
+
+        _chatMessages.update {
+            it + ChatMessage(id = userDbId, role = ChatRole.USER, text = userText, tokenCount = userTokCount) +
+                ChatMessage(
+                    id = assistantDbId,
+                    role = ChatRole.ASSISTANT,
+                    text = "",
+                    isStreaming = true,
+                    backendMode = backend,
+                    alternatives = listOf(""),
+                    activeAlternativeIndex = 0,
+                    statusNote = "Voice Call • Cap $maxOutputTokens"
+                )
+        }
+
+        val callPromptAppendix = CallTurnBudget.buildCallSystemAppendix(
+            isCharacterMode = false,
+            maxTokens = maxOutputTokens
+        )
+        val turnPlan = FrontierPromptOptimizer.buildTurnPlan(
+            prompt = userText,
+            hasWebEvidence = false,
+            frontierModeEnabled = _frontierModeEnabled.value,
+            baseConfig = config
+        )
+        val sysInstruction = listOfNotNull(turnPlan.systemInstruction, callPromptAppendix)
+            .joinToString("\n\n")
+
+        var prevLen = 0
+        var latestText = ""
+        var latestDecode: Double? = null
+        var latestPrefill: Double? = null
+        var latestTtft: Long? = null
+        var latestTok = 0
+        var ttftSent = false
+
+        try {
+            runner.sendChatMessage(
+                modelPath = ready.localPath,
+                backendMode = backend,
+                prompt = userText,
+                config = config,
+                ownerKey = "ai_chat_$sessionId",
+                systemInstruction = sysInstruction,
+                initialHistory = priorHistory,
+                samplerOverride = turnPlan.samplerOverride,
+                maxOutputTokens = maxOutputTokens
+            ) { update ->
+                val full = update.textSoFar
+                if (full.length > prevLen) {
+                    val delta = full.substring(prevLen)
+                    prevLen = full.length
+                    onDelta(delta)
+                }
+                latestText = full
+                latestDecode = update.decodeTps ?: latestDecode
+                latestPrefill = update.prefillTps ?: latestPrefill
+                latestTtft = update.ttftMs ?: latestTtft
+                if (!ttftSent && update.ttftMs != null) {
+                    ttftSent = true
+                    onTtft(update.ttftMs)
+                }
+                latestTok = update.generatedTokens.takeIf { it > 0 }
+                    ?: AlternativeSwipeCodec.estimateTokens(full)
+                _chatMessages.update { list ->
+                    list.map { m ->
+                        if (m.id == assistantDbId) {
+                            m.copy(
+                                text = full,
+                                isStreaming = !update.done,
+                                decodeTps = latestDecode,
+                                prefillTps = latestPrefill,
+                                ttftMs = latestTtft,
+                                tokenCount = latestTok,
+                                alternatives = listOf(full)
+                            )
+                        } else m
+                    }
+                }
+            }
+        } finally {
+            val saved = latestText.ifBlank { "…" }
+            _chatMessages.update { list ->
+                list.map { m ->
+                    if (m.id == assistantDbId) m.copy(text = saved, isStreaming = false, alternatives = listOf(saved))
+                    else m
+                }
+            }
+            repository.updateAiChatMessageFull(
+                id = assistantDbId,
+                content = saved,
+                backendMode = backend.name,
+                decodeTps = latestDecode,
+                prefillTps = latestPrefill,
+                ttftMs = latestTtft,
+                tokenCount = latestTok.takeIf { it > 0 },
+                isError = false,
+                alternatives = listOf(saved),
+                activeIndex = 0,
+                metrics = listOf(SwipeMetric(backend.name, latestDecode, latestPrefill, latestTtft, latestTok.takeIf { it > 0 })),
+                sources = emptyList(),
+                thinkingText = null
+            )
+            repository.touchAiChatSession(sessionId)
+        }
+        return CallTurnResult(
+            userText = userText,
+            assistantText = latestText,
+            decodeTps = latestDecode,
+            prefillTps = latestPrefill,
+            ttftMs = latestTtft,
+            ttfaMs = null,
+            tokenCount = latestTok,
+            maxOutputTokens = maxOutputTokens
+        )
+    }
+
+    private suspend fun executeCharacterCallTurn(
+        ready: ModelImportState.Ready,
+        characterId: String,
+        userText: String,
+        maxOutputTokens: Int,
+        onDelta: (String) -> Unit,
+        onTtft: (Long) -> Unit
+    ): CallTurnResult {
+        val sessionId = _activeSessionId.value ?: ensureActiveSession(characterId).also {
+            if (_activeCharacterId.value == characterId) _activeSessionId.value = it
+        }
+        val card = repository.getCharacterById(characterId)
+            ?: throw IllegalStateException("Character no longer available.")
+        val session = repository.getSessionById(sessionId)
+        val existingMsgs = repository.getSessionMessages(characterId, sessionId)
+        val priorHistory = existingMsgs
+            .filter { !it.isError && it.content.isNotBlank() }
+            .map { it.role to it.content }
+        val pinnedPairs = existingMsgs
+            .filter { it.isPinned && !it.isError && it.content.isNotBlank() }
+            .map { it.role to it.content }
+
+        if (existingMsgs.none { it.role == "user" }) {
+            repository.renameSession(sessionId, AlternativeSwipeCodec.buildSessionTitle(userText))
+        }
+
+        val backend = _chatBackend.value
+        repository.addCharacterMessage(
+            CharacterMessageEntity(
+                characterId = characterId,
+                sessionId = sessionId,
+                role = "user",
+                content = userText,
+                tokenCount = AlternativeSwipeCodec.estimateTokens(userText)
+            )
+        )
+        val assistantMsgId = repository.addCharacterMessage(
+            CharacterMessageEntity(
+                characterId = characterId,
+                sessionId = sessionId,
+                role = "assistant",
+                content = "",
+                backendMode = backend.name,
+                alternativesJson = AlternativeSwipeCodec.encodeAlternatives(listOf("")),
+                activeAlternativeIndex = 0
+            )
+        )
+        repository.touchSession(sessionId)
+        repository.touchCharacter(characterId)
+
+        val resolvedRp = resolveEffectiveRoleplayBoost(card, _tuningConfig.value)
+        val baseSysPrompt = CharacterCardCodec.buildSystemPrompt(
+            card = card,
+            userName = _userPersonaName.value,
+            userPersonaDescription = _userPersonaDescription.value,
+            memoryNote = session?.memoryNote.orEmpty(),
+            pinnedMessages = pinnedPairs,
+            rpBoostEnabled = resolvedRp.enabled,
+            rpBoostStyle = resolvedRp.style,
+            rpSceneGrounding = resolvedRp.sceneGrounding,
+            rpAntiSlop = resolvedRp.antiSlop
+        )
+        val callAppendix = CallTurnBudget.buildCallSystemAppendix(
+            isCharacterMode = true,
+            maxTokens = maxOutputTokens,
+            characterName = card.name
+        )
+        val sysPrompt = "$baseSysPrompt\n\n$callAppendix"
+        val effectiveConfig = _tuningConfig.value.copy(
+            enableThinking = false,
+            temperature = (card.temperatureOverride ?: _tuningConfig.value.temperature).coerceIn(0f, 2f),
+            topP = card.topPOverride ?: _tuningConfig.value.topP,
+            topK = card.topKOverride ?: _tuningConfig.value.topK
+        )
+
+        var prevLen = 0
+        var latestText = ""
+        var latestDecode: Double? = null
+        var latestPrefill: Double? = null
+        var latestTtft: Long? = null
+        var latestTok = 0
+        var ttftSent = false
+
+        try {
+            runner.sendChatMessage(
+                modelPath = ready.localPath,
+                backendMode = backend,
+                prompt = userText,
+                config = effectiveConfig,
+                ownerKey = "char_${characterId}_$sessionId",
+                systemInstruction = sysPrompt,
+                initialHistory = priorHistory,
+                maxOutputTokens = maxOutputTokens
+            ) { update ->
+                val full = update.textSoFar
+                if (full.length > prevLen) {
+                    val delta = full.substring(prevLen)
+                    prevLen = full.length
+                    onDelta(delta)
+                }
+                latestText = full
+                latestDecode = update.decodeTps ?: latestDecode
+                latestPrefill = update.prefillTps ?: latestPrefill
+                latestTtft = update.ttftMs ?: latestTtft
+                if (!ttftSent && update.ttftMs != null) {
+                    ttftSent = true
+                    onTtft(update.ttftMs)
+                }
+                latestTok = update.generatedTokens.takeIf { it > 0 }
+                    ?: AlternativeSwipeCodec.estimateTokens(full)
+            }
+        } finally {
+            val saved = latestText.ifBlank { "…" }
+            repository.updateCharacterMessageFull(
+                id = assistantMsgId,
+                content = saved,
+                backendMode = backend.name,
+                decodeTps = latestDecode,
+                prefillTps = latestPrefill,
+                ttftMs = latestTtft,
+                tokenCount = latestTok.takeIf { it > 0 },
+                isError = false,
+                alternatives = listOf(saved),
+                activeIndex = 0,
+                metrics = listOf(SwipeMetric(backend.name, latestDecode, latestPrefill, latestTtft, latestTok.takeIf { it > 0 })),
+                thinkingText = null
+            )
+            repository.touchSession(sessionId)
+            repository.touchCharacter(characterId)
+        }
+        return CallTurnResult(
+            userText = userText,
+            assistantText = latestText,
+            decodeTps = latestDecode,
+            prefillTps = latestPrefill,
+            ttftMs = latestTtft,
+            ttfaMs = null,
+            tokenCount = latestTok,
+            maxOutputTokens = maxOutputTokens
+        )
+    }
+
+    fun importListeningModel(uri: Uri, onDone: (Result<String>) -> Unit = {}) {
+        viewModelScope.launch {
+            _isImportingListeningModel.value = true
+            val res = runCatching {
+                val info = runner.importListeningModel(uri)
+                _listeningModelPath.value = info.localPath
+                settingsStore.saveListeningModelPath(info.localPath)
+                refreshStorageBreakdown()
+                info.fileName
+            }
+            _isImportingListeningModel.value = false
+            onDone(res)
+        }
+    }
+
+    fun clearListeningModel() {
+        val old = _listeningModelPath.value
+        _listeningModelPath.value = null
+        settingsStore.saveListeningModelPath(null)
+        if (!old.isNullOrBlank()) {
+            viewModelScope.launch(Dispatchers.IO) {
+                runCatching { File(old).delete() }
+                refreshStorageBreakdown()
+            }
+        }
+    }
+
+    fun refreshStorageBreakdown() {
+        viewModelScope.launch(Dispatchers.IO) {
+            val activeMain = (_modelState.value as? ModelImportState.Ready)?.localPath
+            val activeAsr = _listeningModelPath.value
+            _storageBreakdown.value = StorageCleanupManager.scan(
+                context = getApplication(),
+                activeMainModelPath = activeMain,
+                activeListeningModelPath = activeAsr
+            )
+        }
+    }
+
+    fun cleanHeavyStorageJunk(onComplete: (StorageCleanupResult) -> Unit = {}) {
+        if (_isCleaningStorage.value) return
+        cancelInference()
+        stopGpuAutoTune()
+        stopCpuAutoTune()
+        stopChat()
+        stopCharacterChat()
+        activePreloadJob?.cancel()
+        viewModelScope.launch {
+            _isCleaningStorage.value = true
+            try {
+                runner.closeChatSession()
+                _isEngineWarm.value = false
+                val activeMain = (_modelState.value as? ModelImportState.Ready)?.localPath
+                val activeAsr = _listeningModelPath.value
+                val result = withContext(Dispatchers.IO) {
+                    StorageCleanupManager.cleanHeavyCachesAndJunk(
+                        context = getApplication(),
+                        activeMainModelPath = activeMain,
+                        activeListeningModelPath = activeAsr
+                    )
+                }
+                _storageBreakdown.value = result.breakdown
+                _npuCacheSizeMb.value = runner.getNpuCacheSizeMb()
+                _cpuAutoTuneState.update { it.copy(cpuCacheSizeMb = runner.getCpuCacheSizeMb()) }
+                _npuSections.value = MediaTekNpuProbe.scanStagedSections(getApplication())
+                refreshNpuProbe()
+                refreshModelDiagnostics(activeMain)
+                onComplete(result)
+            } finally {
+                _isCleaningStorage.value = false
+            }
+        }
+    }
+
+    fun clearListeningModelsStorage(onComplete: (StorageCleanupResult) -> Unit = {}) {
+        if (_isCleaningStorage.value) return
+        viewModelScope.launch {
+            _isCleaningStorage.value = true
+            try {
+                val activeMain = (_modelState.value as? ModelImportState.Ready)?.localPath
+                _listeningModelPath.value = null
+                settingsStore.saveListeningModelPath(null)
+                val result = withContext(Dispatchers.IO) {
+                    StorageCleanupManager.clearListeningModels(
+                        context = getApplication(),
+                        activeMainModelPath = activeMain
+                    )
+                }
+                _storageBreakdown.value = result.breakdown
+                onComplete(result)
+            } finally {
+                _isCleaningStorage.value = false
+            }
+        }
+    }
+
+    fun clearAttachmentsStorage(onComplete: (StorageCleanupResult) -> Unit = {}) {
+        if (_isCleaningStorage.value) return
+        viewModelScope.launch {
+            _isCleaningStorage.value = true
+            try {
+                val activeMain = (_modelState.value as? ModelImportState.Ready)?.localPath
+                val activeAsr = _listeningModelPath.value
+                val result = withContext(Dispatchers.IO) {
+                    StorageCleanupManager.clearAttachments(
+                        context = getApplication(),
+                        activeMainModelPath = activeMain,
+                        activeListeningModelPath = activeAsr
+                    )
+                }
+                _storageBreakdown.value = result.breakdown
+                onComplete(result)
+            } finally {
+                _isCleaningStorage.value = false
+            }
+        }
+    }
+
+    fun clearAllModelsStorage(onComplete: (StorageCleanupResult) -> Unit = {}) {
+        if (_isCleaningStorage.value) return
+        cancelInference()
+        stopGpuAutoTune()
+        stopCpuAutoTune()
+        stopChat()
+        stopCharacterChat()
+        activePreloadJob?.cancel()
+        activeImportJob?.cancel()
+        viewModelScope.launch {
+            _isCleaningStorage.value = true
+            try {
+                runner.closeChatSession()
+                _isEngineWarm.value = false
+                _listeningModelPath.value = null
+                settingsStore.saveListeningModelPath(null)
+                _modelState.value = ModelImportState.Unloaded
+                _modelDiagnostics.value = null
+                val result = withContext(Dispatchers.IO) {
+                    StorageCleanupManager.clearAllModels(getApplication())
+                }
+                _storageBreakdown.value = result.breakdown
+                _npuCacheSizeMb.value = 0.0
+                _cpuAutoTuneState.update { it.copy(cpuCacheSizeMb = 0.0) }
+                onComplete(result)
+            } finally {
+                _isCleaningStorage.value = false
+            }
+        }
+    }
+
     override fun onCleared() {
         activeInferenceJob?.cancel()
         activeGpuTuneJob?.cancel()
@@ -2234,6 +3856,8 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
         activeCharacterChatJob?.cancel()
         activeImportJob?.cancel()
         activePreloadJob?.cancel()
+        transcriber.release()
+        voiceCall.release()
         super.onCleared()
     }
 }

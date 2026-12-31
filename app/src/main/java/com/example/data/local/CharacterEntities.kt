@@ -5,7 +5,9 @@ import androidx.room.ForeignKey
 import androidx.room.Index
 import androidx.room.PrimaryKey
 import com.example.model.AlternativeSwipeCodec
+import com.example.model.RoleplayBoostStyle
 import com.example.model.SwipeMetric
+import com.example.model.TuningConfig
 
 @Entity(tableName = "character_cards")
 data class CharacterCardEntity(
@@ -27,13 +29,75 @@ data class CharacterCardEntity(
     val temperatureOverride: Float? = null,
     val topPOverride: Float? = null,
     val topKOverride: Int? = null,
+    val rpBoostEnabledOverride: Boolean? = null,
+    val rpBoostStyleOverride: String? = null,
+    val rpAntiSlopOverride: Boolean? = null,
+    val rpCreativeSamplerOverride: Boolean? = null,
+    val rpSceneGroundingOverride: Boolean? = null,
     val activeSessionId: String? = null,
+    val enableFileSending: Boolean = false,
+    val voicePresetId: String? = null,
+    val voicePitchOverride: Float? = null,
+    val voiceRateOverride: Float? = null,
+    val voiceNameOverride: String? = null,
+    val callSkipActions: Boolean = true,
     val createdAtMs: Long = System.currentTimeMillis(),
     val updatedAtMs: Long = System.currentTimeMillis(),
     val lastChattedAtMs: Long = 0L
 ) {
     val tagsList: List<String>
         get() = tagsCsv.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+
+    val hasCustomRpBoost: Boolean
+        get() = rpBoostEnabledOverride != null ||
+            rpBoostStyleOverride != null ||
+            rpAntiSlopOverride != null ||
+            rpCreativeSamplerOverride != null ||
+            rpSceneGroundingOverride != null
+}
+
+data class ResolvedRoleplayBoost(
+    val enabled: Boolean,
+    val style: RoleplayBoostStyle,
+    val sceneGrounding: Boolean,
+    val antiSlop: Boolean,
+    val creativeSampler: Boolean,
+    val isCustomForCard: Boolean
+) {
+    fun applyTo(globalConfig: TuningConfig): TuningConfig = globalConfig.copy(
+        rpBoostEnabled = enabled,
+        rpBoostStyle = style,
+        rpSceneGroundingEnabled = sceneGrounding,
+        rpAntiSlopEnabled = antiSlop,
+        rpCreativeSamplerEnabled = creativeSampler
+    )
+}
+
+fun resolveEffectiveRoleplayBoost(
+    card: CharacterCardEntity?,
+    globalConfig: TuningConfig
+): ResolvedRoleplayBoost {
+    if (card == null || !card.hasCustomRpBoost) {
+        return ResolvedRoleplayBoost(
+            enabled = globalConfig.rpBoostEnabled,
+            style = globalConfig.rpBoostStyle,
+            sceneGrounding = globalConfig.rpSceneGroundingEnabled,
+            antiSlop = globalConfig.rpAntiSlopEnabled,
+            creativeSampler = globalConfig.rpCreativeSamplerEnabled,
+            isCustomForCard = false
+        )
+    }
+    val parsedStyle = card.rpBoostStyleOverride?.let { raw ->
+        runCatching { RoleplayBoostStyle.valueOf(raw) }.getOrNull()
+    } ?: globalConfig.rpBoostStyle
+    return ResolvedRoleplayBoost(
+        enabled = card.rpBoostEnabledOverride ?: globalConfig.rpBoostEnabled,
+        style = parsedStyle,
+        sceneGrounding = card.rpSceneGroundingOverride ?: globalConfig.rpSceneGroundingEnabled,
+        antiSlop = card.rpAntiSlopOverride ?: globalConfig.rpAntiSlopEnabled,
+        creativeSampler = card.rpCreativeSamplerOverride ?: globalConfig.rpCreativeSamplerEnabled,
+        isCustomForCard = true
+    )
 }
 
 @Entity(
@@ -95,7 +159,9 @@ data class CharacterMessageEntity(
     val isPinned: Boolean = false,
     val alternativesJson: String = "[]",
     val activeAlternativeIndex: Int = 0,
-    val alternativesMetaJson: String = "[]"
+    val alternativesMetaJson: String = "[]",
+    val thinkingText: String? = null,
+    val attachmentsJson: String = "[]"
 ) {
     val alternativesList: List<String>
         get() = AlternativeSwipeCodec.decodeAlternatives(alternativesJson, content)
@@ -105,4 +171,7 @@ data class CharacterMessageEntity(
 
     val alternativesMetrics: List<SwipeMetric>
         get() = AlternativeSwipeCodec.decodeMetrics(alternativesMetaJson)
+
+    val attachmentsList: List<com.example.model.ChatAttachment>
+        get() = com.example.model.AttachmentCodec.decode(attachmentsJson)
 }

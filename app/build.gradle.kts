@@ -68,6 +68,18 @@ android {
     includeInApk = false
     includeInBundle = true
   }
+  packaging {
+    jniLibs {
+      // Required so libLiteRtDispatch_MediaTek.so & libLiteRtCompilerPlugin_MediaTek.so
+      // are extracted onto disk inside applicationInfo.nativeLibraryDir for LiteRT dlopen scan.
+      useLegacyPackaging = true
+      excludes += setOf(
+        "lib/armeabi-v7a/libsherpa-onnx-jni.so",
+        "lib/x86/libsherpa-onnx-jni.so",
+        "lib/x86/libonnxruntime.so",
+      )
+    }
+  }
 }
 
 // Configure the Secrets Gradle Plugin to use .env and .env.example files
@@ -118,6 +130,10 @@ dependencies {
   implementation(libs.kotlinx.coroutines.android)
   implementation(libs.kotlinx.coroutines.core)
   implementation(libs.litertlm.android)
+  implementation(libs.litert.api)
+  implementation(libs.litert.npu.runtime.mediatek)
+  implementation(files("libs/sherpa-onnx-static-link-onnxruntime-1.13.2.aar"))
+  implementation(libs.commons.compress)
   // implementation(libs.logging.interceptor)
   // implementation(libs.moshi.kotlin)
   // implementation(libs.okhttp)

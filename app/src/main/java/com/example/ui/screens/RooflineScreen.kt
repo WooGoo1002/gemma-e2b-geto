@@ -511,6 +511,7 @@ private fun EstimateSummaryCard(
         BackendMode.CPU -> est.decodeTps > RecordBaselines.CPU_DECODE_TPS && est.prefillTps > RecordBaselines.CPU_PREFILL_TPS
         BackendMode.GPU -> est.decodeTps > RecordBaselines.GPU_DECODE_TPS && est.prefillTps > RecordBaselines.GPU_PREFILL_TPS
         BackendMode.HYBRID -> est.decodeTps > RecordBaselines.CPU_DECODE_TPS && est.prefillTps > RecordBaselines.GPU_PREFILL_TPS
+        BackendMode.NPU -> est.decodeTps > RecordBaselines.CPU_DECODE_TPS && est.prefillTps > RecordBaselines.GPU_PREFILL_TPS
     }
 
     Surface(

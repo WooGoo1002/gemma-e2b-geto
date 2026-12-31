@@ -18,6 +18,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.lerp
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -30,18 +31,21 @@ fun backendAccent(mode: BackendMode, colorScheme: ColorScheme): Color = when (mo
     BackendMode.HYBRID -> colorScheme.primary
     BackendMode.CPU -> colorScheme.secondary
     BackendMode.GPU -> colorScheme.tertiary
+    BackendMode.NPU -> lerp(colorScheme.primary, colorScheme.tertiary, 0.5f)
 }
 
 fun backendContainer(mode: BackendMode, colorScheme: ColorScheme): Color = when (mode) {
     BackendMode.HYBRID -> colorScheme.primaryContainer
     BackendMode.CPU -> colorScheme.secondaryContainer
     BackendMode.GPU -> colorScheme.tertiaryContainer
+    BackendMode.NPU -> lerp(colorScheme.primaryContainer, colorScheme.tertiaryContainer, 0.5f)
 }
 
 fun backendOnContainer(mode: BackendMode, colorScheme: ColorScheme): Color = when (mode) {
     BackendMode.HYBRID -> colorScheme.onPrimaryContainer
     BackendMode.CPU -> colorScheme.onSecondaryContainer
     BackendMode.GPU -> colorScheme.onTertiaryContainer
+    BackendMode.NPU -> lerp(colorScheme.onPrimaryContainer, colorScheme.onTertiaryContainer, 0.5f)
 }
 
 @Composable

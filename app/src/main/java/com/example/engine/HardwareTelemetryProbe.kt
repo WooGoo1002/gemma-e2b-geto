@@ -90,8 +90,12 @@ object HardwareTelemetryProbe {
         }
 
         val npuLib = listOf(
-            "/vendor/lib64/libneuron_adapter.so",
+            "/system_ext/lib64/libneuronusdk_adapter.9.mtk.so",
+            "/system_ext/lib64/libneuronusdk_adapter.mtk.so",
+            "/vendor/lib64/mt6897/libneuron_runtime.7.so",
+            "/vendor/lib64/mt6897/libneuron_runtime.so",
             "/vendor/lib64/libneuron_adapter_mgvi.so",
+            "/vendor/lib64/libneuron_adapter.so",
             "/vendor/lib64/libneuropilot_hal_utils.so",
             "/vendor/lib64/mt6897/libneuron_adapter.so"
         ).firstOrNull { File(it).exists() }
@@ -121,7 +125,12 @@ object HardwareTelemetryProbe {
             hasVulkan13 = hasVulkan13,
             vulkanLabel = vulkanLabel,
             hasNeuroPilotNpu = npuLib != null,
-            npuLabel = if (npuLib != null) "NeuroPilot lib found" else "No delegate detected",
+            npuLabel = when {
+                npuLib == null -> "No NeuroPilot runtime"
+                npuLib.contains("adapter.9.mtk") -> "AIDL v9 (${File(npuLib).name})"
+                npuLib.contains("runtime.7") -> "MT6897 v7 (${File(npuLib).name})"
+                else -> "Found (${File(npuLib).name})"
+            },
             isPocoX6ProMatch = isPocoX6Pro,
             sampledAtMs = System.currentTimeMillis(),
             processMemory = captureProcessMemory()

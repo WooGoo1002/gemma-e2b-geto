@@ -26,6 +26,7 @@ import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.DeleteSweep
 import androidx.compose.material.icons.rounded.ErrorOutline
 import androidx.compose.material.icons.rounded.FolderOpen
+import androidx.compose.material.icons.rounded.Hub
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.Speed
@@ -57,6 +58,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import com.example.R
+import com.example.engine.Gemma4SectionRole
+import com.example.engine.NpuAbiLogEntry
+import com.example.engine.NpuProbeReport
+import com.example.engine.NpuSectionArtifactStatus
 import com.example.model.BackendMode
 import com.example.model.BestRecords
 import com.example.model.CpuAutoTuneState
@@ -66,6 +71,7 @@ import com.example.model.GpuTuneCandidate
 import com.example.model.HardwareSnapshot
 import com.example.model.ModelDiagnostics
 import com.example.model.ModelImportState
+import com.example.model.NpuDispatchSource
 import com.example.model.RaceSlotState
 import com.example.model.RecordBaselines
 import com.example.model.SlotRunPhase
@@ -74,6 +80,7 @@ import com.example.ui.components.AgniteLogoMark
 import com.example.ui.components.BandwidthWallCard
 import com.example.ui.components.CpuLabCard
 import com.example.ui.components.GpuLabCard
+import com.example.ui.components.NpuLabCard
 import com.example.ui.components.RecordTargetCard
 import com.example.ui.components.StatusPill
 import com.example.ui.components.backendAccent
@@ -84,6 +91,8 @@ import com.example.ui.theme.MonoMetricLarge
 import com.example.ui.theme.MonoMetricMedium
 import com.example.ui.theme.MonoMetricSmall
 import com.example.ui.viewmodel.ArenaRunMode
+import com.example.util.StorageBreakdown
+import com.example.util.StorageCleanupManager
 
 private val QUICK_BENCH_PROMPTS = listOf(
     "Short Decode" to "List 5 concrete ways memory bandwidth limits mobile LLM token generation.",
@@ -134,9 +143,35 @@ fun ArenaScreen(
     lastMeasuredChatDecodeTps: Double? = null,
     lastMeasuredContextTokens: Int = 0,
     lastMajorFaultDelta: Long = 0L,
+    canUndoBandwidth: Boolean = false,
     onToggleKvClone: () -> Unit = {},
     onToggleL3TopKGuard: () -> Unit = {},
     onApplyBandwidthMax: () -> Unit = {},
+    onUndoBandwidth: () -> Unit = {},
+    npuProbe: NpuProbeReport? = null,
+    npuCacheSizeMb: Double = 0.0,
+    npuLabExpanded: Boolean = false,
+    onToggleNpuLabExpanded: () -> Unit = {},
+    onProbeNpuLinker: () -> Unit = {},
+    onRefreshNpuProbe: () -> Unit = {},
+    onDismissNpuCrashBanner: () -> Unit = {},
+    onApplyNpuBackend: () -> Unit = {},
+    onRunNpuTest: () -> Unit = {},
+    onClearNpuCache: () -> Unit = {},
+    npuSections: List<NpuSectionArtifactStatus> = emptyList(),
+    npuAbiLogs: List<NpuAbiLogEntry> = emptyList(),
+    isTestingNpuSections: Boolean = false,
+    onSelectNpuDispatchSource: (NpuDispatchSource) -> Unit = {},
+    onToggleOffloadVisionAudio: () -> Unit = {},
+    onCopyNpuLibsToPrivate: () -> Unit = {},
+    onImportNpuSection: () -> Unit = {},
+    onTestNpuSection: (Gemma4SectionRole) -> Unit = {},
+    onTestAllNpuSections: () -> Unit = {},
+    onCopyNpuAbiLogs: () -> Unit = {},
+    onClearNpuAbiLogs: () -> Unit = {},
+    storageBreakdown: StorageBreakdown = StorageBreakdown(),
+    isCleaningStorage: Boolean = false,
+    onCleanHeavyStorage: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val colorScheme = MaterialTheme.colorScheme
@@ -234,6 +269,10 @@ fun ArenaScreen(
                 ModelImportCard(
                     modelState = modelState,
                     hardware = hardware,
+                    modelDiagnostics = modelDiagnostics,
+                    storageBreakdown = storageBreakdown,
+                    isCleaningStorage = isCleaningStorage,
+                    onCleanHeavyStorage = onCleanHeavyStorage,
                     onPickModel = onPickModel
                 )
             }
@@ -267,7 +306,11 @@ fun ArenaScreen(
                                     modifier = Modifier.size(18.dp)
                                 )
                                 Text(
-                                    text = "${if (tuningConfig.gpuUseIrModel) "IR" else "Std"} ${tuningConfig.gpuActivationType.label} • ${if (tuningConfig.enableYnnpack) "YNN" else "XNN"} ${tuningConfig.cpuThreads}T ${tuningConfig.cpuActivationType.label}${if (tuningConfig.filterKvChannels) " • KV" else ""}",
+                                    text = if (tuningConfig.preferredBackend == BackendMode.NPU) {
+                                        "NPU 780 (MT6897) • ${tuningConfig.activationType.label} • KV ${if (tuningConfig.filterKvChannels) "Trim" else "Full"}"
+                                    } else {
+                                        "${if (tuningConfig.gpuUseIrModel) "IR" else "Std"} ${tuningConfig.gpuActivationType.label} • ${if (tuningConfig.enableYnnpack) "YNN" else "XNN"} ${tuningConfig.cpuThreads}T ${tuningConfig.cpuActivationType.label}${if (tuningConfig.filterKvChannels) " • KV" else ""}"
+                                    },
                                     style = MonoMetricSmall,
                                     color = colorScheme.onSurface,
                                     maxLines = 1,
@@ -439,9 +482,11 @@ fun ArenaScreen(
                     contextTokensUsed = lastMeasuredContextTokens.takeIf { it > 0 } ?: tuningConfig.promptTokensModel,
                     hasSpeculativeSupport = modelDiagnostics?.hasSpeculativeSupport ?: false,
                     majorFaultDelta = lastMajorFaultDelta,
+                    canUndoBandwidth = canUndoBandwidth,
                     onToggleKvClone = onToggleKvClone,
                     onToggleL3TopKGuard = onToggleL3TopKGuard,
-                    onApplyBandwidthMax = onApplyBandwidthMax
+                    onApplyBandwidthMax = onApplyBandwidthMax,
+                    onUndoBandwidth = onUndoBandwidth
                 )
             }
 
@@ -483,7 +528,47 @@ fun ArenaScreen(
                 )
             }
 
-            // Side-by-side 3-Way Results Section
+            // MediaTek NeuroPilot NPU 780 Lab (MT6897)
+            item {
+                val effectiveProbe = npuProbe ?: NpuProbeReport(
+                    deviceSoc = hardware.socModel.ifBlank { "unknown" },
+                    nativeLibraryDir = "",
+                    bundledDispatchFound = false,
+                    bundledCompilerFound = false,
+                    systemLibraries = emptyList(),
+                    bundledLibraries = emptyList(),
+                    preferredAdapterPath = null
+                )
+                NpuLabCard(
+                    modelReady = modelReady,
+                    diagnostics = modelDiagnostics,
+                    tuningConfig = tuningConfig,
+                    npuProbe = effectiveProbe,
+                    npuCacheSizeMb = npuCacheSizeMb,
+                    isRunning = isRunning,
+                    expanded = npuLabExpanded,
+                    onToggleExpanded = onToggleNpuLabExpanded,
+                    onProbeLinker = onProbeNpuLinker,
+                    onRefreshProbe = onRefreshNpuProbe,
+                    onDismissCrashBanner = onDismissNpuCrashBanner,
+                    onApplyNpuBackend = onApplyNpuBackend,
+                    onRunNpuTest = onRunNpuTest,
+                    onClearNpuCache = onClearNpuCache,
+                    npuSections = npuSections,
+                    abiLogs = npuAbiLogs,
+                    isTestingSections = isTestingNpuSections,
+                    onSelectDispatchSource = onSelectNpuDispatchSource,
+                    onToggleOffloadVisionAudio = onToggleOffloadVisionAudio,
+                    onCopyLibsToPrivate = onCopyNpuLibsToPrivate,
+                    onImportSection = onImportNpuSection,
+                    onTestSection = onTestNpuSection,
+                    onTestAllSections = onTestAllNpuSections,
+                    onCopyAbiLogs = onCopyNpuAbiLogs,
+                    onClearAbiLogs = onClearNpuAbiLogs
+                )
+            }
+
+            // Side-by-side Results Section
             item {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
@@ -504,7 +589,7 @@ fun ArenaScreen(
             }
 
             item {
-                val modes = listOf(BackendMode.CPU, BackendMode.GPU, BackendMode.HYBRID)
+                val modes = listOf(BackendMode.CPU, BackendMode.GPU, BackendMode.HYBRID, BackendMode.NPU)
                 if (isWide) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -690,6 +775,10 @@ private fun HybridProfileCard(
 private fun ModelImportCard(
     modelState: ModelImportState,
     hardware: HardwareSnapshot,
+    modelDiagnostics: ModelDiagnostics?,
+    storageBreakdown: StorageBreakdown,
+    isCleaningStorage: Boolean,
+    onCleanHeavyStorage: () -> Unit,
     onPickModel: () -> Unit
 ) {
     val colorScheme = MaterialTheme.colorScheme
@@ -820,6 +909,21 @@ private fun ModelImportCard(
                                     style = MonoMetricSmall,
                                     color = colorScheme.onSurfaceVariant
                                 )
+                                if (modelDiagnostics != null) {
+                                    Text(
+                                        text = if (modelDiagnostics.hasSpeculativeSupport) {
+                                            "MTP Speculative Draft Head: Present"
+                                        } else {
+                                            "No MTP Draft Head (pre-May 2026 build)"
+                                        },
+                                        style = MonoMetricSmall,
+                                        color = if (modelDiagnostics.hasSpeculativeSupport) {
+                                            colorScheme.primary
+                                        } else {
+                                            colorScheme.onSurfaceVariant
+                                        }
+                                    )
+                                }
                             }
                         }
                         OutlinedButton(
@@ -856,6 +960,45 @@ private fun ModelImportCard(
                     }
                 }
             }
+
+            if (storageBreakdown.reclaimableSafeBytes >= 50L * 1024L * 1024L) {
+                Surface(
+                    shape = MaterialTheme.shapes.medium,
+                    color = colorScheme.errorContainer.copy(alpha = 0.55f),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 12.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = "${StorageCleanupManager.formatBytes(storageBreakdown.reclaimableSafeBytes)} reclaimable bloat",
+                                style = MaterialTheme.typography.labelLarge,
+                                color = colorScheme.onErrorContainer
+                            )
+                            Text(
+                                text = "Compiled caches (${storageBreakdown.engineCacheFolderCount}) & NPU staging — active model stays safe",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colorScheme.onErrorContainer.copy(alpha = 0.85f),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        FilledTonalButton(
+                            onClick = onCleanHeavyStorage,
+                            enabled = !isCleaningStorage,
+                            modifier = Modifier.testTag("arena_clean_storage_button")
+                        ) {
+                            Text(stringResource(R.string.arena_clean_storage_cta))
+                        }
+                    }
+                }
+            }
         }
     }
 }
@@ -889,6 +1032,8 @@ private fun RaceSlotCard(
             (slot.prefillTps ?: 0.0) > RecordBaselines.GPU_PREFILL_TPS
         BackendMode.HYBRID -> (slot.decodeTps ?: 0.0) > RecordBaselines.CPU_DECODE_TPS &&
             (slot.prefillTps ?: 0.0) > RecordBaselines.GPU_PREFILL_TPS
+        BackendMode.NPU -> (slot.decodeTps ?: 0.0) > RecordBaselines.CPU_DECODE_TPS &&
+            (slot.prefillTps ?: 0.0) > RecordBaselines.CPU_PREFILL_TPS
     }
 
     Surface(
@@ -915,6 +1060,7 @@ private fun RaceSlotCard(
                             BackendMode.CPU -> Icons.Rounded.Memory
                             BackendMode.GPU -> Icons.Rounded.Bolt
                             BackendMode.HYBRID -> Icons.Rounded.SwapHoriz
+                            BackendMode.NPU -> Icons.Rounded.Hub
                         },
                         contentDescription = null,
                         tint = accent,
@@ -1008,7 +1154,11 @@ private fun RaceSlotCard(
                         text = when {
                             slot.handoffMs != null -> "Swap ${slot.handoffMs}ms"
                             slot.loadTimeMs != null -> "Load ${slot.loadTimeMs}ms"
-                            else -> if (slot.mode == BackendMode.GPU) "OpenCL" else "${cpuThreads}T"
+                            else -> when (slot.mode) {
+                                BackendMode.GPU -> "OpenCL"
+                                BackendMode.NPU -> "MT6897"
+                                else -> "${cpuThreads}T"
+                            }
                         },
                         style = MonoMetricSmall,
                         color = colorScheme.onSurfaceVariant

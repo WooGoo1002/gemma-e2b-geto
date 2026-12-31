@@ -19,6 +19,11 @@ enum class BackendMode(
         label = "Hybrid Split",
         shortLabel = "Hybrid",
         description = "GPU prefill burst + tuned CPU decode handoff"
+    ),
+    NPU(
+        label = "NPU 780",
+        shortLabel = "NPU",
+        description = "MediaTek NeuroPilot NPU 780 (MT6897) via LiteRT Dispatch"
     )
 }
 
@@ -58,6 +63,91 @@ enum class SpeculativeMode(val label: String, val decodeMultiplier: Double) {
     ON("On", 1.42)
 }
 
+enum class RoleplayBoostStyle(
+    val label: String,
+    val tagline: String,
+    val targetTempFloor: Float,
+    val targetTopK: Int,
+    val targetTopP: Float,
+    val repPenalty: Float,
+    val ngramSize: Int
+) {
+    NATURAL(
+        label = "Balanced RP",
+        tagline = "Organic voice, sensory detail & steady pacing",
+        targetTempFloor = 0.85f,
+        targetTopK = 48,
+        targetTopP = 0.93f,
+        repPenalty = 1.07f,
+        ngramSize = 4
+    ),
+    VIVID(
+        label = "Vivid Novel",
+        tagline = "Richer prose, subtext & expressive imagery",
+        targetTempFloor = 0.92f,
+        targetTopK = 56,
+        targetTopP = 0.95f,
+        repPenalty = 1.08f,
+        ngramSize = 4
+    ),
+    PUNCHY(
+        label = "Punchy & Sharp",
+        tagline = "Snappy dialogue, crisp action & zero fluff",
+        targetTempFloor = 0.82f,
+        targetTopK = 40,
+        targetTopP = 0.91f,
+        repPenalty = 1.06f,
+        ngramSize = 4
+    )
+}
+
+enum class AppThemeMode(val label: String) {
+    SYSTEM("System"),
+    DARK("Dark"),
+    LIGHT("Light")
+}
+
+enum class AppColorTheme(
+    val label: String,
+    val tagline: String,
+    val previewLightHex: Long,
+    val previewDarkHex: Long
+) {
+    DYNAMIC("Wallpaper", "Android Material You dynamic colors", 0xFF006970, 0xFF6DD5DF),
+    OCEAN_TEAL("Ocean Teal", "Calm cyan-slate signature palette", 0xFF006970, 0xFF6DD5DF),
+    COBALT_INDIGO("Cobalt", "Crisp electric blue workstation feel", 0xFF2850A7, 0xFFAEC6FF),
+    AMETHYST("Amethyst", "Soft violet glow for night sessions", 0xFF6A3FA0, 0xFFD4BBFF),
+    FOREST_SAGE("Forest", "Grounded emerald and warm earth", 0xFF216944, 0xFF8CD7A7),
+    SUNSET_AMBER("Amber", "Warm copper highlights, easy on eyes", 0xFF8F4E00, 0xFFFFB96E),
+    CRIMSON_ROSE("Crimson", "Bold ruby accent with clean neutral", 0xFFA02749, 0xFFFFB1C1)
+}
+
+data class WebSourceRef(
+    val index: Int,
+    val title: String,
+    val url: String,
+    val domain: String,
+    val snippet: String = ""
+)
+
+enum class NpuDispatchSource(
+    val label: String,
+    val subtitle: String
+) {
+    BUNDLED_APK(
+        label = "Bundled APK (2.5.0)",
+        subtitle = "SELinux-safe nativeLibraryDir matching litert-api 2.5.0 ABI"
+    ),
+    LOCAL_TMP_STAGED(
+        label = "/data/local/tmp/gemma4_mt6897",
+        subtitle = "Direct staged adb path (may hit SELinux dlopen or 2.4.1 ABI block)"
+    ),
+    APP_PRIVATE_COPY(
+        label = "App Private Copy",
+        subtitle = "Copied into app filesDir/npu_dispatch/"
+    )
+}
+
 data class TuningConfig(
     val presetName: String = "Hybrid • IR FP16 + YNN 3T",
     val preferredBackend: BackendMode = BackendMode.HYBRID,
@@ -88,7 +178,14 @@ data class TuningConfig(
     val topP: Float = 0.9f,
     val enableThinking: Boolean = false,
     val enableKvCloneCheckpoint: Boolean = true,
-    val enableL3TopKGuard: Boolean = true
+    val enableL3TopKGuard: Boolean = true,
+    val offloadVisionAudioToNpu: Boolean = false,
+    val npuDispatchSource: NpuDispatchSource = NpuDispatchSource.BUNDLED_APK,
+    val rpBoostEnabled: Boolean = false,
+    val rpBoostStyle: RoleplayBoostStyle = RoleplayBoostStyle.NATURAL,
+    val rpAntiSlopEnabled: Boolean = true,
+    val rpCreativeSamplerEnabled: Boolean = true,
+    val rpSceneGroundingEnabled: Boolean = true
 )
 
 data class BackendEstimate(
@@ -180,7 +277,9 @@ data class BestRecords(
     val bestGpuDecode: Double? = null,
     val bestGpuPrefill: Double? = null,
     val bestHybridDecode: Double? = null,
-    val bestHybridPrefill: Double? = null
+    val bestHybridPrefill: Double? = null,
+    val bestNpuDecode: Double? = null,
+    val bestNpuPrefill: Double? = null
 )
 
 enum class ChatRole { USER, ASSISTANT }
@@ -198,7 +297,12 @@ data class ChatMessage(
     val isError: Boolean = false,
     val alternatives: List<String> = emptyList(),
     val activeAlternativeIndex: Int = 0,
-    val alternativeMetrics: List<SwipeMetric> = emptyList()
+    val alternativeMetrics: List<SwipeMetric> = emptyList(),
+    val sources: List<WebSourceRef> = emptyList(),
+    val statusNote: String? = null,
+    val thinkingText: String? = null,
+    val isThinking: Boolean = false,
+    val attachments: List<ChatAttachment> = emptyList()
 ) {
     val safeAlternatives: List<String>
         get() = if (alternatives.isEmpty()) listOf(text) else alternatives
@@ -215,6 +319,8 @@ data class ModelDiagnostics(
     val supportsFunctionCalling: Boolean = false,
     val minRuntimeVersion: String = "",
     val supportedTextBackends: List<String> = emptyList(),
+    val npuBrand: String = "UNKNOWN",
+    val socName: String = "",
     val gpuCacheSizeMb: Double = 0.0
 )
 

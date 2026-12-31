@@ -18,6 +18,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.slideInVertically
 import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -36,9 +37,11 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.outlined.ChatBubbleOutline
+import androidx.compose.material.icons.outlined.MicNone
 import androidx.compose.material.icons.outlined.Style
 import androidx.compose.material.icons.rounded.ChatBubble
 import androidx.compose.material.icons.rounded.CheckCircle
+import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.Style
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -71,9 +74,18 @@ import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.lifecycle.viewmodel.compose.viewModel
+import androidx.compose.runtime.SideEffect
+import androidx.core.view.WindowCompat
 import com.example.data.local.CharacterCardEntity
+import com.example.engine.CallTarget
+import com.example.engine.MediaTekNpuProbe
+import com.example.model.AppThemeMode
+import com.example.model.CallVoiceSettings
 import com.example.model.CharacterCardCodec
+import com.example.ui.components.VoiceTuningSheet
+import com.example.ui.screens.AiChatHistoryScreen
 import com.example.ui.screens.ArenaScreen
+import com.example.ui.screens.CallModeScreen
 import com.example.ui.screens.CharacterCardEditorDialog
 import com.example.ui.screens.CharacterChatScreen
 import com.example.ui.screens.CharacterHistoryScreen
@@ -83,8 +95,10 @@ import com.example.ui.screens.PlaybookScreen
 import com.example.ui.screens.RooflineScreen
 import com.example.ui.screens.ServerScreen
 import com.example.ui.screens.TelemetryScreen
+import com.example.ui.screens.TranscribeScreen
 import com.example.ui.theme.EdgeTuneTheme
 import com.example.ui.viewmodel.EdgeTuneViewModel
+import com.example.util.StorageCleanupManager
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -96,13 +110,14 @@ enum class EdgeTuneDestination(
     val testTag: String
 ) {
     CHAT(R.string.nav_chat, Icons.Rounded.ChatBubble, Icons.Outlined.ChatBubbleOutline, "nav_chat"),
-    CHARACTERS(R.string.nav_characters, Icons.Rounded.Style, Icons.Outlined.Style, "nav_characters")
+    CHARACTERS(R.string.nav_characters, Icons.Rounded.Style, Icons.Outlined.Style, "nav_characters"),
+    TRANSCRIBE(R.string.nav_transcribe, Icons.Rounded.Mic, Icons.Outlined.MicNone, "nav_transcribe")
 }
 
 enum class LabPage(val title: String) {
     ARENA("Engine Arena"),
     ROOFLINE("Roofline & Tuning"),
-    TELEMETRY("Telemetry")
+    TELEMETRY("Other Settings & Info")
 }
 
 class MainActivity : ComponentActivity() {
@@ -110,8 +125,25 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         setContent {
-            EdgeTuneTheme(dynamicColor = true) {
-                EdgeTuneRoot()
+            val vm: EdgeTuneViewModel = viewModel()
+            val appThemeMode by vm.appThemeMode.collectAsStateWithLifecycle()
+            val appColorTheme by vm.appColorTheme.collectAsStateWithLifecycle()
+            val systemDark = isSystemInDarkTheme()
+            val effectiveDark = when (appThemeMode) {
+                AppThemeMode.SYSTEM -> systemDark
+                AppThemeMode.DARK -> true
+                AppThemeMode.LIGHT -> false
+            }
+            val view = LocalView.current
+            if (!view.isInEditMode) {
+                SideEffect {
+                    val controller = WindowCompat.getInsetsController(window, view)
+                    controller.isAppearanceLightStatusBars = !effectiveDark
+                    controller.isAppearanceLightNavigationBars = !effectiveDark
+                }
+            }
+            EdgeTuneTheme(darkTheme = effectiveDark, colorTheme = appColorTheme) {
+                EdgeTuneRoot(vm = vm)
             }
         }
     }
@@ -125,6 +157,7 @@ private fun EdgeTuneRoot(
     var activeLabPage by rememberSaveable { mutableStateOf<LabPage?>(null) }
     var showPlaybookOverlay by rememberSaveable { mutableStateOf(false) }
     var showServerOverlay by rememberSaveable { mutableStateOf(false) }
+    var showAiChatHistory by rememberSaveable { mutableStateOf(false) }
     var showCharacterHistory by rememberSaveable { mutableStateOf(false) }
     var showCardEditor by remember { mutableStateOf(false) }
     var editingCard by remember { mutableStateOf<CharacterCardEntity?>(null) }
@@ -185,10 +218,87 @@ private fun EdgeTuneRoot(
     val cpuAutoTuneState by vm.cpuAutoTuneState.collectAsStateWithLifecycle()
     val gpuLabExpanded by vm.gpuLabExpanded.collectAsStateWithLifecycle()
     val cpuLabExpanded by vm.cpuLabExpanded.collectAsStateWithLifecycle()
+    val npuLabExpanded by vm.npuLabExpanded.collectAsStateWithLifecycle()
+    val npuProbeReport by vm.npuProbeReport.collectAsStateWithLifecycle()
+    val npuCacheSizeMb by vm.npuCacheSizeMb.collectAsStateWithLifecycle()
+    val npuSections by vm.npuSections.collectAsStateWithLifecycle()
+    val npuAbiLogs by vm.npuAbiLogs.collectAsStateWithLifecycle()
+    val isTestingNpuSections by vm.isTestingNpuSections.collectAsStateWithLifecycle()
+    val storageBreakdown by vm.storageBreakdown.collectAsStateWithLifecycle()
+    val isCleaningStorage by vm.isCleaningStorage.collectAsStateWithLifecycle()
     val chatFontSizeSp by vm.chatFontSizeSp.collectAsStateWithLifecycle()
+    val appThemeMode by vm.appThemeMode.collectAsStateWithLifecycle()
+    val appColorTheme by vm.appColorTheme.collectAsStateWithLifecycle()
+    val webSearchEnabled by vm.webSearchEnabled.collectAsStateWithLifecycle()
+    val frontierModeEnabled by vm.frontierModeEnabled.collectAsStateWithLifecycle()
+    val activeAiSessionId by vm.activeAiSessionId.collectAsStateWithLifecycle()
+    val aiChatSessions by vm.aiChatSessions.collectAsStateWithLifecycle()
+    val activeAiSession by vm.activeAiSession.collectAsStateWithLifecycle()
+    val canUndoBandwidth by vm.canUndoBandwidthTuning.collectAsStateWithLifecycle()
 
     val serverConfig by vm.serverConfig.collectAsStateWithLifecycle()
     val serverState by vm.serverState.collectAsStateWithLifecycle()
+
+    val chatPendingAttachments by vm.chatPendingAttachments.collectAsStateWithLifecycle()
+    val characterPendingAttachments by vm.characterPendingAttachments.collectAsStateWithLifecycle()
+    val isProcessingAttachment by vm.isProcessingAttachment.collectAsStateWithLifecycle()
+    val imageMaxEdgePx by vm.imageMaxEdgePx.collectAsStateWithLifecycle()
+
+    val transcribeState by vm.transcribeState.collectAsStateWithLifecycle()
+    val transcribeEngineMode by vm.transcribeEngineMode.collectAsStateWithLifecycle()
+    val transcribeRecordMode by vm.transcribeRecordMode.collectAsStateWithLifecycle()
+    val transcribeNoiseGate by vm.transcribeNoiseGate.collectAsStateWithLifecycle()
+    val transcribeMaxChunkSec by vm.transcribeMaxChunkSec.collectAsStateWithLifecycle()
+    val listeningModelPath by vm.listeningModelPath.collectAsStateWithLifecycle()
+    val isImportingListeningModel by vm.isImportingListeningModel.collectAsStateWithLifecycle()
+
+    val callState by vm.callState.collectAsStateWithLifecycle()
+    val neuralPackState by vm.neuralPackState.collectAsStateWithLifecycle()
+    val tempCallVoice by vm.tempCallVoice.collectAsStateWithLifecycle()
+    val callBargeInEnabled by vm.callBargeInEnabled.collectAsStateWithLifecycle()
+    val callFillerEnabled by vm.callFillerEnabled.collectAsStateWithLifecycle()
+    val callShowCaptions by vm.callShowCaptions.collectAsStateWithLifecycle()
+
+    var pendingCallCard by remember { mutableStateOf<CharacterCardEntity?>(null) }
+    var pendingTempCall by remember { mutableStateOf(false) }
+    var voiceTuningCard by remember { mutableStateOf<CharacterCardEntity?>(null) }
+    var showTempVoiceTuning by remember { mutableStateOf(false) }
+
+    val callMicPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (!granted) {
+            pendingCallCard = null
+            pendingTempCall = false
+            showTopToast("Microphone permission is required for Call Mode")
+        } else {
+            val targetCard = pendingCallCard
+            val wantTemp = pendingTempCall
+            pendingCallCard = null
+            pendingTempCall = false
+            if (targetCard != null) {
+                vm.startCharacterVoiceCall(targetCard) { err -> showTopToast(err) }
+            } else if (wantTemp) {
+                vm.startTempVoiceCall { err -> showTopToast(err) }
+            }
+        }
+    }
+
+    fun launchCallWithMicCheck(card: CharacterCardEntity?) {
+        val granted = ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+            PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            if (card != null) {
+                vm.startCharacterVoiceCall(card) { err -> showTopToast(err) }
+            } else {
+                vm.startTempVoiceCall { err -> showTopToast(err) }
+            }
+        } else {
+            pendingCallCard = card
+            pendingTempCall = card == null
+            callMicPermissionLauncher.launch(Manifest.permission.RECORD_AUDIO)
+        }
+    }
 
     val activeCharacter = remember(characters, activeCharacterId) {
         activeCharacterId?.let { id -> characters.firstOrNull { it.id == id } }
@@ -203,6 +313,8 @@ private fun EdgeTuneRoot(
     val gpuCacheClearedMsg = stringResource(R.string.gpu_cache_cleared_snackbar)
     val cpuAppliedMsg = stringResource(R.string.cpu_applied_snackbar)
     val cpuCacheClearedMsg = stringResource(R.string.cpu_cache_cleared_snackbar)
+    val npuAppliedMsg = stringResource(R.string.npu_applied_snackbar)
+    val npuCacheClearedMsg = stringResource(R.string.npu_cache_cleared_snackbar)
     val cardImportedMsg = stringResource(R.string.card_imported_snackbar)
     val cardExportedMsg = stringResource(R.string.card_exported_snackbar)
     val tempUpdatedMsg = stringResource(R.string.temp_updated_snackbar)
@@ -215,7 +327,8 @@ private fun EdgeTuneRoot(
 
     val view = LocalView.current
     val keepAwake = isRunning || gpuAutoTuneState.isRunning || cpuAutoTuneState.isRunning ||
-        isChatStreaming || isCharacterChatStreaming || serverState.activeRequests > 0
+        isChatStreaming || isCharacterChatStreaming || serverState.activeRequests > 0 ||
+        transcribeState.isRecording || transcribeState.isFinalizing || callState.isActive
     DisposableEffect(view, keepAwake) {
         val window = (view.context as? ComponentActivity)?.window
         if (keepAwake) {
@@ -233,6 +346,29 @@ private fun EdgeTuneRoot(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) vm.importModel(uri)
+    }
+
+    val npuSectionPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            vm.importNpuSection(uri) { result ->
+                result.onSuccess { imported ->
+                    showTopToast("${context.getString(R.string.npu_section_imported_snackbar)}: ${imported.role.sectionLabel}")
+                }.onFailure { err ->
+                    showTopToast(err.localizedMessage ?: "Failed to import .tflite NPU section.")
+                }
+            }
+        }
+    }
+
+    val neuralPackPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocument()
+    ) { uri ->
+        if (uri != null) {
+            vm.importNeuralVoicePack(uri)
+            showTopToast("Importing neural voice pack…")
+        }
     }
 
     val importCardPicker = rememberLauncherForActivityResult(
@@ -303,20 +439,25 @@ private fun EdgeTuneRoot(
         showTopToast(serverStartedMsg)
     }
 
+    val inFullScreenAiHistory = currentTab == EdgeTuneDestination.CHAT &&
+        showAiChatHistory &&
+        !showServerOverlay &&
+        activeLabPage == null
     val inFullScreenCharacterChat = currentTab == EdgeTuneDestination.CHARACTERS &&
         activeCharacter != null &&
         !showServerOverlay &&
         activeLabPage == null
-    val hideNavChrome = inFullScreenCharacterChat || showServerOverlay || activeLabPage != null
+    val hideNavChrome = inFullScreenAiHistory || inFullScreenCharacterChat || showServerOverlay || activeLabPage != null
 
     // Back handler closes sub-screens/overlays cleanly before returning secondary tabs to Chat
     BackHandler(
-        enabled = showServerOverlay || showPlaybookOverlay || activeLabPage != null || showCharacterHistory || inFullScreenCharacterChat || currentTab != EdgeTuneDestination.CHAT
+        enabled = showServerOverlay || showPlaybookOverlay || activeLabPage != null || showAiChatHistory || showCharacterHistory || inFullScreenCharacterChat || currentTab != EdgeTuneDestination.CHAT
     ) {
         when {
             showServerOverlay -> showServerOverlay = false
             showPlaybookOverlay -> showPlaybookOverlay = false
             activeLabPage != null -> activeLabPage = null
+            showAiChatHistory -> showAiChatHistory = false
             showCharacterHistory -> showCharacterHistory = false
             inFullScreenCharacterChat -> vm.closeCharacterChat()
             else -> currentTab = EdgeTuneDestination.CHAT
@@ -528,15 +669,69 @@ private fun EdgeTuneRoot(
                                         lastMeasuredChatDecodeTps = chatLiveStats.lastDecodeTps ?: characterLiveStats.lastDecodeTps,
                                         lastMeasuredContextTokens = maxOf(chatLiveStats.promptTokens, characterLiveStats.promptTokens),
                                         lastMajorFaultDelta = maxOf(chatLiveStats.majorFaultDelta, characterLiveStats.majorFaultDelta),
-                                        onToggleKvClone = {
-                                            vm.updateTuning { it.copy(enableKvCloneCheckpoint = !it.enableKvCloneCheckpoint) }
-                                        },
-                                        onToggleL3TopKGuard = {
-                                            vm.updateTuning { it.copy(enableL3TopKGuard = !it.enableL3TopKGuard) }
-                                        },
+                                        canUndoBandwidth = canUndoBandwidth,
+                                        onToggleKvClone = { vm.toggleKvCloneCheckpoint() },
+                                        onToggleL3TopKGuard = { vm.toggleL3TopKGuard() },
                                         onApplyBandwidthMax = {
                                             vm.applyBandwidthMaxPreset()
                                             showTopToast(context.getString(R.string.bw_max_applied_snackbar))
+                                        },
+                                        onUndoBandwidth = {
+                                            vm.undoBandwidthOptimization()
+                                            showTopToast(context.getString(R.string.bw_undone_snackbar))
+                                        },
+                                        npuProbe = npuProbeReport,
+                                        npuCacheSizeMb = npuCacheSizeMb,
+                                        npuLabExpanded = npuLabExpanded,
+                                        onToggleNpuLabExpanded = { vm.setNpuLabExpanded(!npuLabExpanded) },
+                                        onProbeNpuLinker = vm::probeNpuLinker,
+                                        onRefreshNpuProbe = vm::refreshNpuProbe,
+                                        onDismissNpuCrashBanner = vm::dismissNpuCrashBanner,
+                                        onApplyNpuBackend = {
+                                            vm.applyNpuBackend()
+                                            showTopToast(npuAppliedMsg)
+                                        },
+                                        onRunNpuTest = vm::runNpuBenchmarkNow,
+                                        onClearNpuCache = {
+                                            vm.clearNpuCache()
+                                            showTopToast(npuCacheClearedMsg)
+                                        },
+                                        npuSections = npuSections,
+                                        npuAbiLogs = npuAbiLogs,
+                                        isTestingNpuSections = isTestingNpuSections,
+                                        onSelectNpuDispatchSource = vm::setNpuDispatchSource,
+                                        onToggleOffloadVisionAudio = {
+                                            vm.toggleOffloadVisionAudioToNpu()
+                                            showTopToast(
+                                                if (!tuningConfig.offloadVisionAudioToNpu) "Multimodal NPU offload enabled"
+                                                else "Multimodal NPU offload disabled"
+                                            )
+                                        },
+                                        onCopyNpuLibsToPrivate = {
+                                            vm.copyStagedDispatchLibsToPrivate { _, msg ->
+                                                showTopToast(msg)
+                                            }
+                                        },
+                                        onImportNpuSection = { npuSectionPicker.launch(arrayOf("*/*")) },
+                                        onTestNpuSection = vm::testNpuSection,
+                                        onTestAllNpuSections = vm::testAllNpuSections,
+                                        onCopyNpuAbiLogs = {
+                                            val cm = context.getSystemService(android.content.ClipboardManager::class.java)
+                                            cm?.setPrimaryClip(
+                                                android.content.ClipData.newPlainText(
+                                                    "NPU ABI Log",
+                                                    MediaTekNpuProbe.formatAbiLogsForCopy()
+                                                )
+                                            )
+                                            showTopToast(context.getString(R.string.npu_log_copied_snackbar))
+                                        },
+                                        onClearNpuAbiLogs = vm::clearNpuAbiLogs,
+                                        storageBreakdown = storageBreakdown,
+                                        isCleaningStorage = isCleaningStorage,
+                                        onCleanHeavyStorage = {
+                                            vm.cleanHeavyStorageJunk { res ->
+                                                showTopToast("Freed ${StorageCleanupManager.formatBytes(res.bytesFreed)} (${res.itemsDeleted} files)")
+                                            }
                                         }
                                     )
 
@@ -574,9 +769,45 @@ private fun EdgeTuneRoot(
                                         onRefreshTelemetry = vm::refreshTelemetry,
                                         onDeleteRun = vm::deleteRun,
                                         onClearAllRuns = vm::clearAllRuns,
+                                        themeMode = appThemeMode,
+                                        colorTheme = appColorTheme,
+                                        onThemeModeChange = vm::setAppThemeMode,
+                                        onColorThemeChange = vm::setAppColorTheme,
+                                        chatFontSizeSp = chatFontSizeSp,
+                                        onChatFontSizeChange = { sp ->
+                                            vm.setChatFontSizeSp(sp)
+                                        },
+                                        tuningConfig = tuningConfig,
+                                        onSaveGlobalRoleplayBoost = { en, st, sg, aslop, cs ->
+                                            vm.applyRoleplayBoostSettings(en, st, sg, aslop, cs)
+                                            showTopToast(context.getString(R.string.rp_boost_saved_snackbar))
+                                        },
                                         isServerRunning = serverState.isRunning,
                                         serverPort = serverState.activePort,
-                                        onOpenServer = { showServerOverlay = true }
+                                        onOpenServer = { showServerOverlay = true },
+                                        storageBreakdown = storageBreakdown,
+                                        isCleaningStorage = isCleaningStorage,
+                                        onRefreshStorage = vm::refreshStorageBreakdown,
+                                        onCleanHeavyStorage = {
+                                            vm.cleanHeavyStorageJunk { res ->
+                                                showTopToast("Freed ${StorageCleanupManager.formatBytes(res.bytesFreed)} (${res.itemsDeleted} files)")
+                                            }
+                                        },
+                                        onClearListeningModels = {
+                                            vm.clearListeningModelsStorage { res ->
+                                                showTopToast("Cleared ASR model (${StorageCleanupManager.formatBytes(res.bytesFreed)})")
+                                            }
+                                        },
+                                        onClearAttachments = {
+                                            vm.clearAttachmentsStorage { res ->
+                                                showTopToast("Cleared media (${StorageCleanupManager.formatBytes(res.bytesFreed)})")
+                                            }
+                                        },
+                                        onClearAllModels = {
+                                            vm.clearAllModelsStorage { res ->
+                                                showTopToast("Removed all models (${StorageCleanupManager.formatBytes(res.bytesFreed)})")
+                                            }
+                                        }
                                     )
                                 }
                             }
@@ -584,59 +815,107 @@ private fun EdgeTuneRoot(
                     } else {
                         Crossfade(targetState = currentTab, label = "tab_transition") { tab ->
                             when (tab) {
-                                EdgeTuneDestination.CHAT -> ChatScreen(
-                                    modelState = modelState,
-                                    tuningConfig = tuningConfig,
-                                    messages = chatMessages,
-                                    draft = chatDraft,
-                                    selectedBackend = chatBackend,
-                                    liveTokenStats = chatLiveStats,
-                                    isStreaming = isChatStreaming,
-                                    isLoadingEngine = chatLoadingEngine,
-                                    isEngineWarm = isEngineWarm,
-                                    isEnginePreloading = isEnginePreloading,
-                                    onDraftChange = vm::setChatDraft,
-                                    onBackendChange = vm::setChatBackend,
-                                    onSend = vm::sendChatMessage,
-                                    onStop = vm::stopChat,
-                                    onNewChat = vm::startNewChat,
-                                    onRegenerateLast = vm::regenerateLastAssistantReply,
-                                    onCycleAlternative = vm::cycleAssistantAlternative,
-                                    onPickModel = { modelPicker.launch(arrayOf("*/*")) },
-                                    onCopyMessage = {
-                                        showTopToast(copiedMsg)
-                                    },
-                                    onTemperatureChange = { temp ->
-                                        vm.updateTuning { it.copy(temperature = temp, presetName = "Custom") }
-                                        showTopToast(tempUpdatedMsg)
-                                    },
-                                    onToggleThinking = { enabled ->
-                                        vm.updateTuning { it.copy(enableThinking = enabled) }
-                                        showTopToast(if (enabled) "Thinking enabled" else "Thinking disabled")
-                                    },
-                                    chatFontSizeSp = chatFontSizeSp,
-                                    onFontSizeChange = { sp ->
-                                        vm.setChatFontSizeSp(sp)
-                                        showTopToast("Text size set to ${sp}sp")
-                                    },
-                                    onUpdateContextShift = { enabled, keepGreeting, discardPct ->
-                                        vm.updateTuning {
-                                            it.copy(
-                                                smartContextTrim = enabled,
-                                                contextShiftKeepGreeting = keepGreeting,
-                                                contextShiftDiscardPct = discardPct
-                                            )
-                                        }
-                                        showTopToast(
-                                            if (enabled) "Context Shift ON ($discardPct%)"
-                                            else "Context Shift OFF"
+                                EdgeTuneDestination.CHAT -> {
+                                    if (showAiChatHistory) {
+                                        AiChatHistoryScreen(
+                                            sessions = aiChatSessions,
+                                            activeSessionId = activeAiSessionId,
+                                            onBack = { showAiChatHistory = false },
+                                            onCreateNewSession = {
+                                                vm.startNewChat()
+                                                showAiChatHistory = false
+                                            },
+                                            onSelectSession = { sid ->
+                                                vm.selectAiChatSession(sid)
+                                                showAiChatHistory = false
+                                            },
+                                            onRenameSession = vm::renameAiChatSession,
+                                            onDeleteSession = vm::deleteAiChatSession
                                         )
-                                    },
-                                    onOpenArena = { activeLabPage = LabPage.ARENA },
-                                    onOpenRoofline = { activeLabPage = LabPage.ROOFLINE },
-                                    onOpenTelemetry = { activeLabPage = LabPage.TELEMETRY },
-                                    onOpenServer = { showServerOverlay = true }
-                                )
+                                    } else {
+                                        ChatScreen(
+                                            modelState = modelState,
+                                            tuningConfig = tuningConfig,
+                                            messages = chatMessages,
+                                            activeSessionTitle = activeAiSession?.title ?: "New Chat",
+                                            sessionCount = aiChatSessions.size,
+                                            webSearchEnabled = webSearchEnabled,
+                                            frontierModeEnabled = frontierModeEnabled,
+                                            draft = chatDraft,
+                                            selectedBackend = chatBackend,
+                                            liveTokenStats = chatLiveStats,
+                                            isStreaming = isChatStreaming,
+                                            isLoadingEngine = chatLoadingEngine,
+                                            isEngineWarm = isEngineWarm,
+                                            isEnginePreloading = isEnginePreloading,
+                                            onDraftChange = vm::setChatDraft,
+                                            onBackendChange = vm::setChatBackend,
+                                            onToggleWebSearch = { enabled ->
+                                                vm.setWebSearchEnabled(enabled)
+                                                showTopToast(if (enabled) "Web Search ON" else "Web Search OFF")
+                                            },
+                                            onToggleFrontierMode = { enabled ->
+                                                vm.setFrontierModeEnabled(enabled)
+                                                showTopToast(if (enabled) "Smart Mode ON" else "Smart Mode OFF")
+                                            },
+                                            onSend = vm::sendChatMessage,
+                                            onStop = vm::stopChat,
+                                            onNewChat = vm::startNewChat,
+                                            onOpenHistory = { showAiChatHistory = true },
+                                            onRegenerateLast = vm::regenerateLastAssistantReply,
+                                            onCycleAlternative = vm::cycleAssistantAlternative,
+                                            onPickModel = { modelPicker.launch(arrayOf("*/*")) },
+                                            onCopyMessage = {
+                                                showTopToast(copiedMsg)
+                                            },
+                                            onTemperatureChange = { temp ->
+                                                vm.updateTuning { it.copy(temperature = temp, presetName = "Custom") }
+                                                showTopToast(tempUpdatedMsg)
+                                            },
+                                            onToggleThinking = { enabled ->
+                                                vm.updateTuning { it.copy(enableThinking = enabled) }
+                                                showTopToast(if (enabled) "Thinking enabled" else "Thinking disabled")
+                                            },
+                                            chatFontSizeSp = chatFontSizeSp,
+                                            onUpdateContextShift = { enabled, keepGreeting, discardPct ->
+                                                vm.updateTuning {
+                                                    it.copy(
+                                                        smartContextTrim = enabled,
+                                                        contextShiftKeepGreeting = keepGreeting,
+                                                        contextShiftDiscardPct = discardPct
+                                                    )
+                                                }
+                                                showTopToast(
+                                                    if (enabled) "Context Shift ON ($discardPct%)"
+                                                    else "Context Shift OFF"
+                                                )
+                                            },
+                                            onOpenArena = { activeLabPage = LabPage.ARENA },
+                                            onOpenRoofline = { activeLabPage = LabPage.ROOFLINE },
+                                            onOpenTelemetry = { activeLabPage = LabPage.TELEMETRY },
+                                            onOpenServer = { showServerOverlay = true },
+                                            pendingAttachments = chatPendingAttachments,
+                                            imageMaxEdgePx = imageMaxEdgePx,
+                                            isProcessingAttachment = isProcessingAttachment,
+                                            onImageMaxEdgeChange = vm::setImageMaxEdgePx,
+                                            onPickImageUri = { uri ->
+                                                vm.attachImageToChat(uri) { err -> showTopToast(err) }
+                                            },
+                                            onPickAudioUri = { uri ->
+                                                vm.attachAudioToChat(uri) { err -> showTopToast(err) }
+                                            },
+                                            onPickDocumentUri = { uri ->
+                                                vm.attachDocumentToChat(uri) { err -> showTopToast(err) }
+                                            },
+                                            onRemovePendingAttachment = vm::removeChatPendingAttachment,
+                                            onStartCall = { launchCallWithMicCheck(card = null) },
+                                            onOpenVoiceTuning = {
+                                                vm.ensureVoiceTtsReady()
+                                                showTempVoiceTuning = true
+                                            }
+                                        )
+                                    }
+                                }
 
                                 EdgeTuneDestination.CHARACTERS -> {
                                     if (activeCharacter != null && showCharacterHistory) {
@@ -736,10 +1015,6 @@ private fun EdgeTuneRoot(
                                                 showTopToast(if (enabled) "Thinking enabled" else "Thinking disabled")
                                             },
                                             chatFontSizeSp = chatFontSizeSp,
-                                            onFontSizeChange = { sp ->
-                                                vm.setChatFontSizeSp(sp)
-                                                showTopToast("Text size set to ${sp}sp")
-                                            },
                                             onUpdateContextShift = { enabled, keepGreeting, discardPct ->
                                                 vm.updateTuning {
                                                     it.copy(
@@ -752,6 +1027,55 @@ private fun EdgeTuneRoot(
                                                     if (enabled) "Context Shift ON ($discardPct%)"
                                                     else "Context Shift OFF"
                                                 )
+                                            },
+                                            onUpdateCharacterRoleplayBoost = { en, st, sg, aslop, cs ->
+                                                vm.updateCharacterRoleplayBoost(
+                                                    characterId = activeCharacter.id,
+                                                    enabled = en,
+                                                    style = st,
+                                                    sceneGrounding = sg,
+                                                    antiSlop = aslop,
+                                                    creativeSampler = cs
+                                                )
+                                                showTopToast(
+                                                    if (en) "Saved for ${activeCharacter.name} (${st.label})"
+                                                    else "Roleplay Boost off for ${activeCharacter.name}"
+                                                )
+                                            },
+                                            onResetCharacterRoleplayBoost = {
+                                                vm.resetCharacterRoleplayBoost(activeCharacter.id)
+                                                showTopToast("${activeCharacter.name} set to Global Default")
+                                            },
+                                            onSaveGlobalRoleplayBoost = { en, st, sg, aslop, cs ->
+                                                vm.applyRoleplayBoostSettings(en, st, sg, aslop, cs)
+                                                showTopToast("Global default Roleplay Boost saved")
+                                            },
+                                            onOpenOtherSettings = { activeLabPage = LabPage.TELEMETRY },
+                                            pendingAttachments = characterPendingAttachments,
+                                            imageMaxEdgePx = imageMaxEdgePx,
+                                            isProcessingAttachment = isProcessingAttachment,
+                                            onToggleFileSending = { enabled ->
+                                                vm.updateCharacterFileSending(activeCharacter.id, enabled)
+                                                showTopToast(
+                                                    if (enabled) "File sending ON for ${activeCharacter.name}"
+                                                    else "File sending OFF for ${activeCharacter.name}"
+                                                )
+                                            },
+                                            onImageMaxEdgeChange = vm::setImageMaxEdgePx,
+                                            onPickImageUri = { uri ->
+                                                vm.attachImageToCharacter(uri) { err -> showTopToast(err) }
+                                            },
+                                            onPickAudioUri = { uri ->
+                                                vm.attachAudioToCharacter(uri) { err -> showTopToast(err) }
+                                            },
+                                            onPickDocumentUri = { uri ->
+                                                vm.attachDocumentToCharacter(uri) { err -> showTopToast(err) }
+                                            },
+                                            onRemovePendingAttachment = vm::removeCharacterPendingAttachment,
+                                            onStartCall = { launchCallWithMicCheck(card = activeCharacter) },
+                                            onOpenVoiceTuning = {
+                                                vm.ensureVoiceTtsReady()
+                                                voiceTuningCard = activeCharacter
                                             }
                                         )
                                     } else {
@@ -792,6 +1116,53 @@ private fun EdgeTuneRoot(
                                         )
                                     }
                                 }
+
+                                EdgeTuneDestination.TRANSCRIBE -> {
+                                    TranscribeScreen(
+                                        state = transcribeState,
+                                        engineMode = transcribeEngineMode,
+                                        recordMode = transcribeRecordMode,
+                                        noiseGateEnabled = transcribeNoiseGate,
+                                        maxChunkSec = transcribeMaxChunkSec,
+                                        listeningModelPath = listeningModelPath,
+                                        isImportingListeningModel = isImportingListeningModel,
+                                        modelState = modelState,
+                                        onEngineModeChange = vm::setTranscribeEngineMode,
+                                        onRecordModeChange = vm::setTranscribeRecordMode,
+                                        onNoiseGateChange = vm::setTranscribeNoiseGate,
+                                        onMaxChunkSecChange = vm::setTranscribeMaxChunkSec,
+                                        onStartRecording = vm::startTranscribing,
+                                        onStopRecording = vm::stopTranscribing,
+                                        onRetryChunk = vm::retryTranscribeChunk,
+                                        onClearTranscript = vm::clearTranscript,
+                                        onToggleCleanUp = vm::toggleTranscribeCleanUp,
+                                        onPolishWithModel = vm::polishTranscriptWithModel,
+                                        hasModelForPolish = (modelState is com.example.model.ModelImportState.Ready) || !listeningModelPath.isNullOrBlank(),
+                                        onSendToChat = { transcript ->
+                                            val sentImmediately = vm.sendTranscriptToChatAndRespond(transcript)
+                                            showAiChatHistory = false
+                                            currentTab = EdgeTuneDestination.CHAT
+                                            showTopToast(
+                                                if (sentImmediately) "Sent and replying in AI Chat"
+                                                else "Load a model to reply — placed in draft"
+                                            )
+                                        },
+                                        onCopied = { showTopToast(copiedMsg) },
+                                        onImportListeningModel = { uri ->
+                                            vm.importListeningModel(uri) { res ->
+                                                res.onSuccess { fileName ->
+                                                    showTopToast("Listening model ready: $fileName")
+                                                }.onFailure { err ->
+                                                    showTopToast(err.localizedMessage ?: "Failed to import listening model")
+                                                }
+                                            }
+                                        },
+                                        onClearListeningModel = {
+                                            vm.clearListeningModel()
+                                            showTopToast("Using main chat model")
+                                        }
+                                    )
+                                }
                             }
                         }
                     }
@@ -807,7 +1178,7 @@ private fun EdgeTuneRoot(
             modifier = Modifier
                 .align(Alignment.TopCenter)
                 .statusBarsPadding()
-                .padding(top = 8.dp, start = 16.dp, end = 16.dp)
+                .padding(top = 62.dp, start = 16.dp, end = 16.dp)
         ) {
             Surface(
                 shape = CircleShape,
@@ -854,7 +1225,7 @@ private fun EdgeTuneRoot(
                 showCardEditor = false
                 editingCard = null
             },
-            onSave = { existingId, name, avatarUri, keepAvatar, existingAvatarPath, desc, pers, scen, firstMes, mesEx, sys, postHist, notes, tags, temp, topP, topK ->
+            onSave = { existingId, name, avatarUri, keepAvatar, existingAvatarPath, desc, pers, scen, firstMes, mesEx, sys, postHist, notes, tags, temp, topP, topK, enableFileSending ->
                 vm.saveCharacterCard(
                     existingId = existingId,
                     name = name,
@@ -872,12 +1243,101 @@ private fun EdgeTuneRoot(
                     tagsCsv = tags,
                     temperatureOverride = temp,
                     topPOverride = topP,
-                    topKOverride = topK
+                    topKOverride = topK,
+                    enableFileSending = enableFileSending
                 ) {
                     showCardEditor = false
                     editingCard = null
                 }
             }
+        )
+    }
+
+    if (callState.isActive) {
+        CallModeScreen(
+            state = callState,
+            showCaptions = callShowCaptions,
+            onToggleCaptions = { vm.setCallShowCaptions(!callShowCaptions) },
+            onToggleMute = vm::toggleCallMute,
+            onInterrupt = vm::interruptVoiceCall,
+            onOpenVoiceTuning = {
+                vm.ensureVoiceTtsReady()
+                val target = callState.target
+                if (target is CallTarget.Character) {
+                    val card = characters.firstOrNull { it.id == target.cardId }
+                    if (card != null) voiceTuningCard = card else showTempVoiceTuning = true
+                } else {
+                    showTempVoiceTuning = true
+                }
+            },
+            onEndCall = vm::endVoiceCall
+        )
+    }
+
+    val tuningCard = voiceTuningCard
+    if (tuningCard != null) {
+        val latestCard = characters.firstOrNull { it.id == tuningCard.id } ?: tuningCard
+        VoiceTuningSheet(
+            title = "${latestCard.name}'s Voice",
+            isCharacterMode = true,
+            initialSettings = CallVoiceSettings.forCharacter(latestCard),
+            cleanSystemVoices = callState.cleanSystemVoices,
+            neuralPackState = neuralPackState,
+            previewingVoiceKey = callState.previewingVoiceKey,
+            bargeInEnabled = callBargeInEnabled,
+            fillerEnabled = callFillerEnabled,
+            onBargeInChange = vm::setCallBargeInEnabled,
+            onFillerChange = vm::setCallFillerEnabled,
+            onDownloadNeuralPack = { variant -> vm.downloadNeuralVoicePack(variant) },
+            onImportNeuralPack = {
+                neuralPackPicker.launch(arrayOf("*/*"))
+            },
+            onCancelNeuralTask = vm::cancelNeuralVoicePackTask,
+            onDeleteNeuralPack = {
+                vm.deleteNeuralVoicePack()
+                showTopToast("Neural voice pack removed")
+            },
+            onPreview = { settings -> vm.previewCallVoice(settings, latestCard.name) },
+            onStopPreview = vm::stopVoicePreview,
+            onSave = { settings ->
+                vm.saveCharacterCallVoice(latestCard.id, settings)
+                showTopToast("Saved voice for ${latestCard.name}")
+            },
+            onDismiss = { voiceTuningCard = null },
+            previewErrorMessage = callState.errorMessage,
+            onEnsureTtsReady = vm::ensureVoiceTtsInitialized,
+            onDismissPreviewError = vm::clearVoicePreviewError
+        )
+    }
+
+    if (showTempVoiceTuning) {
+        VoiceTuningSheet(
+            title = "AI Call Voice (Standard TTS)",
+            isCharacterMode = false,
+            initialSettings = tempCallVoice,
+            cleanSystemVoices = callState.cleanSystemVoices,
+            neuralPackState = neuralPackState,
+            previewingVoiceKey = callState.previewingVoiceKey,
+            bargeInEnabled = callBargeInEnabled,
+            fillerEnabled = callFillerEnabled,
+            onBargeInChange = vm::setCallBargeInEnabled,
+            onFillerChange = vm::setCallFillerEnabled,
+            onDownloadNeuralPack = { variant -> vm.downloadNeuralVoicePack(variant) },
+            onImportNeuralPack = {
+                neuralPackPicker.launch(arrayOf("*/*"))
+            },
+            onCancelNeuralTask = vm::cancelNeuralVoicePackTask,
+            onDeleteNeuralPack = vm::deleteNeuralVoicePack,
+            onPreview = { settings -> vm.previewCallVoice(settings, null) },
+            onStopPreview = vm::stopVoicePreview,
+            onSave = { settings ->
+                vm.saveTempCallVoice(settings)
+                showTopToast("Standard TTS settings saved")
+            },
+            onDismiss = { showTempVoiceTuning = false },
+            previewErrorMessage = callState.errorMessage,
+            onEnsureTtsReady = vm::ensureVoiceTtsInitialized,
+            onDismissPreviewError = vm::clearVoicePreviewError
         )
     }
 }

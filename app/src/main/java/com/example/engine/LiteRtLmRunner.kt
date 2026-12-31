@@ -5,17 +5,23 @@ import android.net.Uri
 import android.os.Process
 import android.os.StatFs
 import android.provider.OpenableColumns
+import com.example.model.AttachmentCodec
+import com.example.model.AttachmentKind
 import com.example.model.BackendMode
 import com.example.model.BandwidthMetrics
+import com.example.model.ChatAttachment
 import com.example.model.CpuTuneCandidate
 import com.example.model.EngineActivationType
 import com.example.model.GpuTuneCandidate
 import com.example.model.ModelDiagnostics
+import com.example.model.NpuDispatchSource
 import com.example.model.SlotRunPhase
 import com.example.model.SpeculativeMode
 import com.example.model.TuningConfig
+import com.example.util.StorageCleanupManager
 import com.google.ai.edge.litertlm.ActivationDataType
 import com.google.ai.edge.litertlm.Backend
+import com.google.ai.edge.litertlm.Content
 import com.google.ai.edge.litertlm.Contents
 import com.google.ai.edge.litertlm.Conversation
 import com.google.ai.edge.litertlm.ConversationConfig
@@ -27,6 +33,8 @@ import com.google.ai.edge.litertlm.InputData
 import com.google.ai.edge.litertlm.Message
 import com.google.ai.edge.litertlm.Modality
 import com.google.ai.edge.litertlm.ModelInfo
+import com.google.ai.edge.litertlm.NoRepeatNgramConfig
+import com.google.ai.edge.litertlm.RepetitionPenaltyConfig
 import com.google.ai.edge.litertlm.SamplerConfig
 import com.google.ai.edge.litertlm.SessionConfig
 import com.google.ai.edge.litertlm.SpeculativeDecodingConfig
@@ -126,6 +134,9 @@ class LiteRtLmRunner(private val context: Context) {
                 val graph = if (config.gpuUseIrModel) "ir" else "std"
                 "gpu_${graph}_${config.activationType.name.lowercase()}"
             }
+            BackendMode.NPU -> {
+                "npu_${config.activationType.name.lowercase()}"
+            }
         }
         return File(cacheRootDir, flavor).apply { mkdirs() }.absolutePath
     }
@@ -144,6 +155,17 @@ class LiteRtLmRunner(private val context: Context) {
         var total = 0L
         cacheRootDir.listFiles()?.forEach { child ->
             if (child.name.startsWith("cpu_")) {
+                child.walkTopDown().forEach { f -> if (f.isFile) total += f.length() }
+            }
+        }
+        return total / (1024.0 * 1024.0)
+    }
+
+    fun getNpuCacheSizeMb(): Double {
+        if (!cacheRootDir.exists()) return 0.0
+        var total = 0L
+        cacheRootDir.listFiles()?.forEach { child ->
+            if (child.name.startsWith("npu_")) {
                 child.walkTopDown().forEach { f -> if (f.isFile) total += f.length() }
             }
         }
@@ -174,6 +196,17 @@ class LiteRtLmRunner(private val context: Context) {
         }
     }
 
+    suspend fun clearNpuCaches() = withContext(Dispatchers.IO) {
+        engineMutex.withLock {
+            closeChatSessionUnsafe()
+            cacheRootDir.listFiles()?.forEach { child ->
+                if (child.name.startsWith("npu_")) {
+                    child.deleteRecursively()
+                }
+            }
+        }
+    }
+
     private suspend inline fun <T> withWorkerPriority(boost: Boolean, crossinline block: suspend () -> T): T {
         if (!boost) return block()
         val prevPriority = runCatching { Process.getThreadPriority(Process.myTid()) }.getOrNull()
@@ -196,6 +229,12 @@ class LiteRtLmRunner(private val context: Context) {
                 val textBackends = runCatching {
                     info.supportedBackends(Modality.TEXT).map { it.name }
                 }.getOrDefault(emptyList())
+                val npuBrand = runCatching {
+                    info.npuBrand(Modality.TEXT).name
+                }.getOrDefault("UNKNOWN")
+                val socName = runCatching {
+                    info.socName(Modality.TEXT)
+                }.getOrNull().orEmpty()
                 ModelDiagnostics(
                     modelType = info.modelType.name,
                     maxContextTokens = runCatching { info.maxContextTokens() }.getOrDefault(0),
@@ -211,6 +250,8 @@ class LiteRtLmRunner(private val context: Context) {
                     } ?: false,
                     minRuntimeVersion = runCatching { info.minRuntimeVersion() }.getOrNull().orEmpty(),
                     supportedTextBackends = textBackends,
+                    npuBrand = npuBrand,
+                    socName = socName,
                     gpuCacheSizeMb = cacheMb
                 )
             }
@@ -232,7 +273,11 @@ class LiteRtLmRunner(private val context: Context) {
         val speculativeMode: SpeculativeMode,
         val speculativeLenience: Float,
         val pinBigCoresOnly: Boolean,
-        val cpuAffinityMask: String
+        val cpuAffinityMask: String,
+        val hasVision: Boolean = false,
+        val hasAudio: Boolean = false,
+        val offloadVisionAudioToNpu: Boolean = false,
+        val npuDispatchSource: NpuDispatchSource = NpuDispatchSource.BUNDLED_APK
     )
 
     private val engineMutex = Mutex()
@@ -308,8 +353,80 @@ class LiteRtLmRunner(private val context: Context) {
         val didCloneCheckpoint: Boolean = false,
         val nativeContextTokens: Int? = null,
         val majorFaultDelta: Long = 0L,
-        val swapMb: Long = 0L
+        val swapMb: Long = 0L,
+        val thinkingSoFar: String = "",
+        val isThinking: Boolean = false
     )
+
+    data class ThoughtSplit(
+        val thinking: String,
+        val answer: String,
+        val isInsideThinkBlock: Boolean
+    )
+
+    companion object {
+        private const val TAG = "LiteRtLmRunner"
+        private const val MAX_OUTPUT_BENCH = 128
+
+        fun extractChannelThought(channels: Map<String, String>): String {
+            if (channels.isEmpty()) return ""
+            val preferred = channels.entries.firstOrNull { (k, v) ->
+                v.isNotEmpty() && (
+                    k.contains("thought", ignoreCase = true) ||
+                        k.contains("think", ignoreCase = true) ||
+                        k.contains("reason", ignoreCase = true)
+                    )
+            }?.value
+            if (!preferred.isNullOrEmpty()) return preferred
+            return channels.values.firstOrNull { it.isNotEmpty() }.orEmpty()
+        }
+
+        fun splitThoughtAndAnswer(rawText: String, channelThought: String): ThoughtSplit {
+            var thought = channelThought
+            var answer = rawText
+            var insideBlock = false
+
+            // Handle inline <think>...</think>
+            val thinkStart = answer.indexOf("<think>")
+            if (thinkStart >= 0) {
+                val thinkEnd = answer.indexOf("</think>", startIndex = thinkStart + 7)
+                if (thinkEnd >= 0) {
+                    val inner = answer.substring(thinkStart + 7, thinkEnd).trim()
+                    if (inner.isNotEmpty()) {
+                        thought = if (thought.isBlank()) inner else "$thought\n$inner"
+                    }
+                    answer = (answer.substring(0, thinkStart) + answer.substring(thinkEnd + 8)).trimStart()
+                } else {
+                    val inner = answer.substring(thinkStart + 7)
+                    thought = if (thought.isBlank()) inner else "$thought$inner"
+                    answer = answer.substring(0, thinkStart)
+                    insideBlock = true
+                }
+            }
+
+            // Handle Gemma channel delimiter <|channel>thought...<channel|>
+            val chStart = answer.indexOf("<|channel>thought")
+            if (chStart >= 0) {
+                val contentStart = chStart + "<|channel>thought".length
+                val chEnd = answer.indexOf("<channel|>", startIndex = contentStart)
+                if (chEnd >= 0) {
+                    val inner = answer.substring(contentStart, chEnd).trim()
+                    if (inner.isNotEmpty()) {
+                        thought = if (thought.isBlank()) inner else "$thought\n$inner"
+                    }
+                    answer = (answer.substring(0, chStart) + answer.substring(chEnd + 10)).trimStart()
+                } else {
+                    val inner = answer.substring(contentStart).trimStart('\n', ' ')
+                    thought = if (thought.isBlank()) inner else "$thought$inner"
+                    answer = answer.substring(0, chStart)
+                    insideBlock = true
+                }
+            }
+
+            val isThinking = insideBlock || (thought.isNotBlank() && answer.isBlank())
+            return ThoughtSplit(thinking = thought, answer = answer, isInsideThinkBlock = isThinking)
+        }
+    }
 
     suspend fun closeChatSession() = withContext(Dispatchers.IO) {
         engineMutex.withLock {
@@ -349,10 +466,7 @@ class LiteRtLmRunner(private val context: Context) {
             val startNs = System.nanoTime()
             val shouldPinCpu = effectiveBackend == BackendMode.CPU && resolvedConfig.pinBigCoresOnly
             val specCfg = mapSpeculativeConfig(resolvedConfig)
-            val backend = when (effectiveBackend) {
-                BackendMode.GPU -> Backend.GPU()
-                else -> Backend.CPU(numOfThreads = resolvedConfig.cpuThreads)
-            }
+            val backend = resolveLiteRtBackend(effectiveBackend, resolvedConfig)
             val engine = Engine(
                 EngineConfig(
                     modelPath = modelPath,
@@ -369,21 +483,23 @@ class LiteRtLmRunner(private val context: Context) {
                 } else {
                     CpuAffinityHelper.restoreAllCores()
                 }
-                engine.initialize()
-                if (shouldPinCpu) {
-                    CpuAffinityHelper.applyMaskToSelf(resolvedConfig.cpuAffinityMask)
+                    initializeEngineWithNpuGuard(engine, effectiveBackend, resolvedConfig, "preloadChatEngine")
+                    if (shouldPinCpu) {
+                        CpuAffinityHelper.applyMaskToSelf(resolvedConfig.cpuAffinityMask)
+                    }
                 }
+                chatEngine = engine
+                chatSessionKey = key
+                ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
             }
-            chatEngine = engine
-            chatSessionKey = key
-            ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
         }
-    }
 
     private fun buildSessionKey(
         modelPath: String,
         effectiveBackend: BackendMode,
-        config: TuningConfig
+        config: TuningConfig,
+        hasVision: Boolean = false,
+        hasAudio: Boolean = false
     ): ChatSessionKey = ChatSessionKey(
         modelPath = modelPath,
         backendMode = effectiveBackend,
@@ -397,8 +513,273 @@ class LiteRtLmRunner(private val context: Context) {
         speculativeMode = config.speculativeMode,
         speculativeLenience = if (config.speculativeMode == SpeculativeMode.OFF) 0f else config.speculativeLenience,
         pinBigCoresOnly = config.pinBigCoresOnly,
-        cpuAffinityMask = config.cpuAffinityMask
+        cpuAffinityMask = config.cpuAffinityMask,
+        hasVision = hasVision,
+        hasAudio = hasAudio,
+        offloadVisionAudioToNpu = config.offloadVisionAudioToNpu,
+        npuDispatchSource = config.npuDispatchSource
     )
+
+    /**
+     * Imports a user-selected listening / speech `.litertlm` model into app storage without replacing
+     * the main chat model file.
+     */
+    suspend fun importListeningModel(uri: Uri): ImportedModelInfo = withContext(Dispatchers.IO) {
+        val resolver = context.contentResolver
+        val rawName = runCatching {
+            resolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                if (c.moveToFirst()) c.getString(0) else null
+            }
+        }.getOrNull()?.takeIf { it.isNotBlank() } ?: "listening_model.litertlm"
+        val safeName = "asr_" + rawName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
+        val target = File(modelsDir, safeName)
+        val tempFile = File(modelsDir, "$safeName.part")
+        modelsDir.listFiles()?.forEach { existing ->
+            if (existing.absolutePath != tempFile.absolutePath &&
+                existing.name.startsWith("asr_") &&
+                existing.name.endsWith(".part")
+            ) {
+                existing.delete()
+            }
+        }
+        try {
+            resolver.openInputStream(uri)?.use { ins ->
+                FileOutputStream(tempFile).use { out -> ins.copyTo(out, 256 * 1024) }
+            } ?: throw IllegalStateException("Could not open selected listening model file.")
+            if (tempFile.length() < 1024L) {
+                throw IllegalStateException("Selected listening model appears empty or unreadable.")
+            }
+            // Remove older listening models so repeated imports cannot silently pile up multi-GB copies
+            modelsDir.listFiles()?.forEach { existing ->
+                if (existing.name.startsWith("asr_") &&
+                    existing.absolutePath != tempFile.absolutePath &&
+                    existing.absolutePath != target.absolutePath
+                ) {
+                    existing.delete()
+                }
+            }
+            if (target.exists()) target.delete()
+            if (!tempFile.renameTo(target)) {
+                tempFile.copyTo(target, overwrite = true)
+                tempFile.delete()
+            }
+            ImportedModelInfo(
+                fileName = rawName,
+                localPath = target.absolutePath,
+                sizeBytes = target.length()
+            )
+        } catch (e: CancellationException) {
+            tempFile.delete()
+            throw e
+        } catch (e: Exception) {
+            tempFile.delete()
+            throw e
+        }
+    }
+
+    /**
+     * Transcribes a single 16 kHz mono WAV chunk verbatim using Gemma 4's native audio encoder
+     * via LiteRT-LM Content.AudioBytes. Temperature is locked to 0.0 and thinking is off so output
+     * stays strictly faithful to spoken words without paraphrasing.
+     */
+    @OptIn(ExperimentalApi::class)
+    suspend fun transcribeAudioChunk(
+        modelPath: String,
+        wavBytes: ByteArray,
+        backendMode: BackendMode,
+        config: TuningConfig,
+        onPartial: (String) -> Unit = {}
+    ): String = withContext(Dispatchers.IO) {
+        engineMutex.withLock {
+            val effectiveBackend = resolveChatEngineBackend(backendMode)
+            val resolvedConfig = HybridOptimizer.resolveConfigForBackend(effectiveBackend, config.copy(enableThinking = false))
+            applyNativeEngineFlags(resolvedConfig, hasNeuroPilotNpuCached())
+
+            val existing = chatSessionKey
+            val keepVision = existing != null && existing.modelPath == modelPath && existing.hasVision
+            val key = buildSessionKey(
+                modelPath = modelPath,
+                effectiveBackend = effectiveBackend,
+                config = resolvedConfig,
+                hasVision = keepVision,
+                hasAudio = true
+            )
+
+            if (chatSessionKey != key || chatEngine == null) {
+                closeChatSessionUnsafe()
+                val shouldPinCpu = effectiveBackend == BackendMode.CPU && resolvedConfig.pinBigCoresOnly
+                val specCfg = mapSpeculativeConfig(resolvedConfig)
+                val backend = resolveLiteRtBackend(effectiveBackend, resolvedConfig)
+                val visionBackend = resolveVisionBackend(effectiveBackend, resolvedConfig, keepVision)
+                val audioBackend = resolveAudioBackend(effectiveBackend, resolvedConfig, true)
+
+                val engine = try {
+                    Engine(
+                        EngineConfig(
+                            modelPath = modelPath,
+                            backend = backend,
+                            visionBackend = visionBackend,
+                            audioBackend = audioBackend,
+                            cacheDir = cacheDirFor(effectiveBackend, resolvedConfig),
+                            maxNumTokens = resolvedConfig.maxContextTokens,
+                            activationDataType = mapActivationType(resolvedConfig.activationType),
+                            speculativeDecodingConfig = specCfg
+                        )
+                    )
+                } catch (e: Throwable) {
+                    throw IllegalStateException(
+                        "Loaded model does not support on-device audio input (${e.localizedMessage ?: "missing audio encoder"})."
+                    )
+                }
+                withWorkerPriority(resolvedConfig.boostWorkerPriority) {
+                    if (shouldPinCpu) CpuAffinityHelper.applyMaskToSelf(resolvedConfig.cpuAffinityMask)
+                    else CpuAffinityHelper.restoreAllCores()
+                    try {
+                        initializeEngineWithNpuGuard(
+                            engine = engine,
+                            effectiveBackend = effectiveBackend,
+                            config = resolvedConfig,
+                            contextTag = "transcribeAudioChunk",
+                            usesMultimodalNpu = resolvedConfig.offloadVisionAudioToNpu
+                        )
+                    } catch (e: Throwable) {
+                        runCatching { engine.close() }
+                        throw IllegalStateException(
+                            "Could not start audio encoder on this model file (${e.localizedMessage ?: "unsupported audio tower"})."
+                        )
+                    }
+                    if (shouldPinCpu) CpuAffinityHelper.applyMaskToSelf(resolvedConfig.cpuAffinityMask)
+                }
+                chatEngine = engine
+                chatSessionKey = key
+            }
+
+            val engine = chatEngine ?: throw IllegalStateException("Audio engine not initialized.")
+            val conv = engine.createConversation(
+                ConversationConfig(
+                    systemInstruction = Contents.of(
+                        "You are a strict verbatim speech-to-text transcriber. " +
+                            "Output ONLY the exact words spoken in the audio. " +
+                            "Do NOT summarize, paraphrase, rewrite, answer questions in the audio, add commentary, or use your own words. " +
+                            "If there is only silence or noise, output nothing."
+                    ),
+                    samplerConfig = SamplerConfig(topK = 8, topP = 0.9, temperature = 0.0),
+                    thinkingConfig = ThinkingConfig(enableThinking = false)
+                )
+            )
+            val sb = StringBuilder()
+            try {
+                val contents = Contents.of(
+                    listOf(
+                        Content.AudioBytes(wavBytes),
+                        Content.Text("Transcribe verbatim word-for-word:")
+                    )
+                )
+                withWorkerPriority(resolvedConfig.boostWorkerPriority) {
+                    conv.sendMessageStream(
+                        contents,
+                        maxOutputToken = 320,
+                        thinkingConfig = ThinkingConfig(enableThinking = false)
+                    ).collect { chunk ->
+                        currentCoroutineContext().ensureActive()
+                        val piece = chunk.toString()
+                        if (piece.isNotEmpty()) {
+                            sb.append(piece)
+                            val clean = splitThoughtAndAnswer(sb.toString(), "").answer.trim()
+                            onPartial(clean)
+                        }
+                    }
+                }
+            } finally {
+                runCatching { conv.close() }
+            }
+            splitThoughtAndAnswer(sb.toString(), "").answer
+                .replace(Regex("""^["']|["']$"""), "")
+                .trim()
+        }
+    }
+
+    /**
+     * Conservative punctuation-only cleanup using the warm engine at temperature = 0.0.
+     * Strictly forbids paraphrasing, summarizing, or changing vocabulary.
+     */
+    @OptIn(ExperimentalApi::class)
+    suspend fun polishTranscriptConservative(
+        modelPath: String,
+        rawText: String,
+        backendMode: BackendMode,
+        config: TuningConfig
+    ): String = withContext(Dispatchers.IO) {
+        val cleanInput = rawText.trim()
+        if (cleanInput.isEmpty()) return@withContext ""
+        engineMutex.withLock {
+            val effectiveBackend = resolveChatEngineBackend(backendMode)
+            val resolvedConfig = HybridOptimizer.resolveConfigForBackend(effectiveBackend, config.copy(enableThinking = false))
+            applyNativeEngineFlags(resolvedConfig, hasNeuroPilotNpuCached())
+
+            val prev = chatSessionKey
+            val keepVision = prev != null && prev.modelPath == modelPath && prev.hasVision
+            val keepAudio = prev != null && prev.modelPath == modelPath && prev.hasAudio
+            val key = buildSessionKey(modelPath, effectiveBackend, resolvedConfig, keepVision, keepAudio)
+            if (chatSessionKey != key || chatEngine == null) {
+                closeChatSessionUnsafe()
+                val backend = resolveLiteRtBackend(effectiveBackend, resolvedConfig)
+                val engine = Engine(
+                    EngineConfig(
+                        modelPath = modelPath,
+                        backend = backend,
+                        visionBackend = resolveVisionBackend(effectiveBackend, resolvedConfig, keepVision),
+                        audioBackend = resolveAudioBackend(effectiveBackend, resolvedConfig, keepAudio),
+                        cacheDir = cacheDirFor(effectiveBackend, resolvedConfig),
+                        maxNumTokens = resolvedConfig.maxContextTokens,
+                        activationDataType = mapActivationType(resolvedConfig.activationType),
+                        speculativeDecodingConfig = mapSpeculativeConfig(resolvedConfig)
+                    )
+                )
+                initializeEngineWithNpuGuard(
+                    engine = engine,
+                    effectiveBackend = effectiveBackend,
+                    config = resolvedConfig,
+                    contextTag = "polishTranscript",
+                    usesMultimodalNpu = (keepVision || keepAudio) && resolvedConfig.offloadVisionAudioToNpu
+                )
+                chatEngine = engine
+                chatSessionKey = key
+            }
+
+            val engine = chatEngine ?: return@withContext cleanInput
+            val cap = (cleanInput.length / 2 + 48).coerceIn(64, 512)
+            val conv = engine.createConversation(
+                ConversationConfig(
+                    systemInstruction = Contents.of(
+                        "You are a minimal copy-editor. Add only punctuation, capitalization, and remove filler sounds like 'um'/'uh' or accidental doubled words. " +
+                            "Keep every other word and phrasing IDENTICAL. Do NOT rephrase, rewrite, summarize, answer, or add commentary. Output ONLY the cleaned text."
+                    ),
+                    samplerConfig = SamplerConfig(topK = 4, topP = 0.9, temperature = 0.0),
+                    thinkingConfig = ThinkingConfig(enableThinking = false)
+                )
+            )
+            val sb = StringBuilder()
+            try {
+                withWorkerPriority(resolvedConfig.boostWorkerPriority) {
+                    conv.sendMessageStream(
+                        cleanInput,
+                        maxOutputToken = cap,
+                        thinkingConfig = ThinkingConfig(enableThinking = false)
+                    ).collect { chunk ->
+                        currentCoroutineContext().ensureActive()
+                        sb.append(chunk.toString())
+                    }
+                }
+            } finally {
+                runCatching { conv.close() }
+            }
+            val result = splitThoughtAndAnswer(sb.toString(), "").answer
+                .replace(Regex("""^["']|["']$"""), "")
+                .trim()
+            result.ifEmpty { cleanInput }
+        }
+    }
 
     private fun closeChatSessionUnsafe() {
         clearCheckpointUnsafe()
@@ -478,12 +859,24 @@ class LiteRtLmRunner(private val context: Context) {
         temperatureOverride: Float? = null,
         topPOverride: Float? = null,
         topKOverride: Int? = null,
+        isRoleplayMode: Boolean = false,
+        samplerOverride: HybridOptimizer.EffectiveRoleplaySampler? = null,
+        ephemeralPrefix: String? = null,
+        attachments: List<ChatAttachment> = emptyList(),
+        maxOutputTokens: Int? = null,
         onUpdate: (ChatTurnUpdate) -> Unit
     ) = withContext(Dispatchers.IO) {
         engineMutex.withLock {
-            val effTemp = (temperatureOverride ?: config.temperature).coerceIn(0f, 2f)
-            val effTopP = (topPOverride ?: config.topP).coerceIn(0.1f, 1f)
-            val effTopK = HybridOptimizer.resolveEffectiveTopK(topKOverride ?: config.topK, config)
+            val samplerProfile = samplerOverride ?: HybridOptimizer.resolveChatSampler(
+                config = config,
+                isRoleplayMode = isRoleplayMode,
+                temperatureOverride = temperatureOverride,
+                topPOverride = topPOverride,
+                topKOverride = topKOverride
+            )
+            val effTemp = samplerProfile.temperature
+            val effTopP = samplerProfile.topP.toFloat()
+            val effTopK = samplerProfile.topK
             val effectiveConfig = config.copy(
                 temperature = effTemp,
                 topP = effTopP,
@@ -497,10 +890,37 @@ class LiteRtLmRunner(private val context: Context) {
             val resolvedConfig = HybridOptimizer.resolveConfigForBackend(effectiveBackend, effectiveConfig)
             applyNativeEngineFlags(resolvedConfig, hasNeuroPilotNpuCached())
 
-            val key = buildSessionKey(modelPath, effectiveBackend, resolvedConfig)
+            val imageFiles = attachments.filter { it.kind == AttachmentKind.IMAGE }.map { File(it.localPath) }.filter { it.exists() }
+            val audioFiles = attachments.filter { it.kind == AttachmentKind.AUDIO }.map { File(it.localPath) }.filter { it.exists() }
+            val hasMediaNow = imageFiles.isNotEmpty() || audioFiles.isNotEmpty()
+            val prevKey = chatSessionKey
+            val sameBaseModel = prevKey != null && prevKey.modelPath == modelPath && prevKey.backendMode == effectiveBackend
+            val needVision = imageFiles.isNotEmpty() || (sameBaseModel && prevKey.hasVision)
+            val needAudio = audioFiles.isNotEmpty() || (sameBaseModel && prevKey.hasAudio)
+
+            val key = buildSessionKey(
+                modelPath = modelPath,
+                effectiveBackend = effectiveBackend,
+                config = resolvedConfig,
+                hasVision = needVision,
+                hasAudio = needAudio
+            )
             val shouldPinCpu = effectiveBackend == BackendMode.CPU && resolvedConfig.pinBigCoresOnly
             val thinkingCfg = ThinkingConfig(enableThinking = resolvedConfig.enableThinking)
-            val samplerSig = "${effTopK}_${effTopP}_${effTemp}_${resolvedConfig.enableThinking}"
+            val repPenaltyCfg = samplerProfile.repetitionPenalty?.let { penalty ->
+                RepetitionPenaltyConfig(
+                    repetitionPenalty = penalty,
+                    windowSize = samplerProfile.repPenaltyWindow
+                )
+            }
+            val noRepeatNgramCfg = samplerProfile.noRepeatNgramSize?.let { ngram ->
+                NoRepeatNgramConfig(
+                    noRepeatNgramSize = ngram,
+                    windowSize = samplerProfile.ngramWindow
+                )
+            }
+            val samplerSig = "${effTopK}_${effTopP}_${effTemp}_${resolvedConfig.enableThinking}_" +
+                "${samplerProfile.repetitionPenalty}_${samplerProfile.noRepeatNgramSize}"
             var loadTimeMs = 0L
 
             if (chatSessionKey != key || chatEngine == null) {
@@ -508,14 +928,15 @@ class LiteRtLmRunner(private val context: Context) {
                 onUpdate(ChatTurnUpdate(textSoFar = "", isLoadingEngine = true))
                 val loadStartNs = System.nanoTime()
                 val specCfg = mapSpeculativeConfig(resolvedConfig)
-                val backend = when (effectiveBackend) {
-                    BackendMode.GPU -> Backend.GPU()
-                    else -> Backend.CPU(numOfThreads = resolvedConfig.cpuThreads)
-                }
+                val backend = resolveLiteRtBackend(effectiveBackend, resolvedConfig)
+                val visionBackend = resolveVisionBackend(effectiveBackend, resolvedConfig, needVision)
+                val audioBackend = resolveAudioBackend(effectiveBackend, resolvedConfig, needAudio)
                 val engine = Engine(
                     EngineConfig(
                         modelPath = modelPath,
                         backend = backend,
+                        visionBackend = visionBackend,
+                        audioBackend = audioBackend,
                         cacheDir = cacheDirFor(effectiveBackend, resolvedConfig),
                         maxNumTokens = resolvedConfig.maxContextTokens,
                         activationDataType = mapActivationType(resolvedConfig.activationType),
@@ -528,7 +949,23 @@ class LiteRtLmRunner(private val context: Context) {
                     } else {
                         CpuAffinityHelper.restoreAllCores()
                     }
-                    engine.initialize()
+                    try {
+                        initializeEngineWithNpuGuard(
+                            engine = engine,
+                            effectiveBackend = effectiveBackend,
+                            config = resolvedConfig,
+                            contextTag = "sendChatMessage",
+                            usesMultimodalNpu = (needVision || needAudio) && resolvedConfig.offloadVisionAudioToNpu
+                        )
+                    } catch (e: Throwable) {
+                        runCatching { engine.close() }
+                        if (hasMediaNow) {
+                            throw IllegalStateException(
+                                "This model file does not support the attached media (${e.localizedMessage ?: "missing multimodal encoder"})."
+                            )
+                        }
+                        throw e
+                    }
                     if (shouldPinCpu) {
                         CpuAffinityHelper.applyMaskToSelf(resolvedConfig.cpuAffinityMask)
                     }
@@ -551,10 +988,32 @@ class LiteRtLmRunner(private val context: Context) {
             } else {
                 null
             }
+            val docBlock = AttachmentCodec.buildDocumentContextBlock(attachments)
+            val outgoingPrompt = buildString {
+                if (!ephemeralPrefix.isNullOrBlank()) {
+                    append(ephemeralPrefix.trim())
+                    append("\n\n")
+                }
+                if (docBlock.isNotBlank()) {
+                    append(docBlock)
+                    append("\n\n")
+                }
+                if (!ephemeralPrefix.isNullOrBlank() || docBlock.isNotBlank()) {
+                    append("User question: ")
+                }
+                append(prompt.ifBlank {
+                    when {
+                        imageFiles.isNotEmpty() && audioFiles.isNotEmpty() -> "Describe these images and audio."
+                        imageFiles.isNotEmpty() -> "Describe what you see in this image."
+                        audioFiles.isNotEmpty() -> "Listen to this audio and respond to it."
+                        else -> "Summarize the attached document."
+                    }
+                })
+            }
             val trimmedCtx = HybridOptimizer.trimHistoryForContextBudget(
                 systemPrompt = systemInstruction,
                 fullHistory = initialHistory,
-                newPrompt = prompt,
+                newPrompt = outgoingPrompt,
                 maxContextTokens = resolvedConfig.maxContextTokens,
                 smartTrimEnabled = resolvedConfig.smartContextTrim,
                 warmAnchorHistory = anchorCandidate,
@@ -638,6 +1097,7 @@ class LiteRtLmRunner(private val context: Context) {
 
             val memBefore = HardwareTelemetryProbe.captureProcessMemory()
             val builder = StringBuilder()
+            val thoughtBuilder = StringBuilder()
             val sendStartNs = System.nanoTime()
             val totalPromptToks = trimmedCtx.estimatedPromptTokens
             var firstTokenNs: Long? = null
@@ -646,25 +1106,75 @@ class LiteRtLmRunner(private val context: Context) {
 
             try {
                 withWorkerPriority(resolvedConfig.boostWorkerPriority) {
-                    conv.sendMessageAsync(prompt, thinkingConfig = thinkingCfg).collect { chunk ->
+                    val messageFlow = if (hasMediaNow) {
+                        val contentItems = buildList<Content> {
+                            imageFiles.forEach { add(Content.ImageBytes(it.readBytes())) }
+                            audioFiles.forEach { add(Content.AudioBytes(it.readBytes())) }
+                            add(Content.Text(outgoingPrompt))
+                        }
+                        conv.sendMessageStream(
+                            Contents.of(contentItems),
+                            repetitionPenaltyConfig = repPenaltyCfg,
+                            noRepeatNgramConfig = noRepeatNgramCfg,
+                            maxOutputToken = maxOutputTokens,
+                            thinkingConfig = thinkingCfg
+                        )
+                    } else {
+                        conv.sendMessageStream(
+                            outgoingPrompt,
+                            repetitionPenaltyConfig = repPenaltyCfg,
+                            noRepeatNgramConfig = noRepeatNgramCfg,
+                            maxOutputToken = maxOutputTokens,
+                            thinkingConfig = thinkingCfg
+                        )
+                    }
+                    var hasThoughtDelimiter = resolvedConfig.enableThinking
+                    var totalGenChars = 0
+                    var lastEmitNs = 0L
+                    var lastWasThinking = false
+                    messageFlow.collect { chunk ->
                         currentCoroutineContext().ensureActive()
                         val textChunk = chunk.toString()
-                        if (textChunk.isNotEmpty()) {
+                        val channelChunk = extractChannelThought(chunk.channels)
+                        if (textChunk.isNotEmpty() || channelChunk.isNotEmpty()) {
                             val nowNs = System.nanoTime()
+                            val isFirstToken = firstTokenNs == null
                             val recordedFirst = firstTokenNs ?: nowNs.also { firstTokenNs = it }
                             lastTokenNs = nowNs
-                            builder.append(textChunk)
+                            if (channelChunk.isNotEmpty()) {
+                                thoughtBuilder.append(channelChunk)
+                                totalGenChars += channelChunk.length
+                                hasThoughtDelimiter = true
+                            }
+                            if (textChunk.isNotEmpty()) {
+                                builder.append(textChunk)
+                                totalGenChars += textChunk.length
+                                if (!hasThoughtDelimiter && textChunk.indexOf('<') >= 0) {
+                                    hasThoughtDelimiter = true
+                                }
+                            }
                             chunkCount++
-                            val textNow = builder.toString()
+                            // Throttle intermediate Compose/stat updates to ~20 Hz (50ms) so UI churn never
+                            // steals CPU/memory bandwidth from native token decode, while always emitting first token.
+                            if (!isFirstToken && (nowNs - lastEmitNs) < 50_000_000L) {
+                                return@collect
+                            }
+                            lastEmitNs = nowNs
+                            val split = if (hasThoughtDelimiter) {
+                                splitThoughtAndAnswer(builder.toString(), thoughtBuilder.toString())
+                            } else {
+                                ThoughtSplit(thinking = "", answer = builder.toString(), isInsideThinkBlock = false)
+                            }
+                            lastWasThinking = split.isInsideThinkBlock
                             val ttftMs = (recordedFirst - sendStartNs) / 1_000_000L
-                            val estGenNow = estimateTokens(textNow).coerceAtLeast(chunkCount).coerceAtLeast(1)
+                            val estGenNow = max(chunkCount, max(1, (totalGenChars / 3.7).toInt()))
                             val decodeSecNow = ((nowNs - recordedFirst) / 1_000_000_000.0)
                             val liveTps = if (decodeSecNow >= 0.08 && estGenNow > 1) {
                                 ((estGenNow - 1) / decodeSecNow).coerceAtLeast(0.1)
                             } else null
                             onUpdate(
                                 ChatTurnUpdate(
-                                    textSoFar = textNow,
+                                    textSoFar = split.answer,
                                     ttftMs = ttftMs,
                                     loadTimeMs = loadTimeMs,
                                     decodeTps = liveTps,
@@ -674,7 +1184,9 @@ class LiteRtLmRunner(private val context: Context) {
                                     keptPrefixTokens = trimmedCtx.keptPrefixTokens,
                                     didShiftNow = trimmedCtx.didShiftNow,
                                     didReuseShiftAnchor = trimmedCtx.didReuseAnchor,
-                                    didCloneCheckpoint = didCloneCheckpoint
+                                    didCloneCheckpoint = didCloneCheckpoint,
+                                    thinkingSoFar = split.thinking,
+                                    isThinking = lastWasThinking
                                 )
                             )
                         }
@@ -690,11 +1202,18 @@ class LiteRtLmRunner(private val context: Context) {
             val endNs = if (lastTokenNs > 0L) lastTokenNs else System.nanoTime()
             val ttftNs = ((firstTokenNs ?: endNs) - sendStartNs).coerceAtLeast(1_000_000L)
             val decodeNs = (endNs - (firstTokenNs ?: endNs)).coerceAtLeast(1_000_000L)
-            val outputText = builder.toString()
-            chatTranscript.add("user" to prompt)
-            chatTranscript.add("assistant" to outputText)
-            val promptToks = estimateTokens(prompt)
-            val estGenToks = estimateTokens(outputText).coerceAtLeast(chunkCount).coerceAtLeast(1)
+            val finalSplit = splitThoughtAndAnswer(builder.toString(), thoughtBuilder.toString())
+            val outputText = finalSplit.answer
+            val finalThinking = finalSplit.thinking.trim()
+            if (prompt.isNotBlank()) {
+                chatTranscript.add("user" to prompt)
+                chatTranscript.add("assistant" to outputText)
+            } else {
+                // Media-only turn cannot match text-only history filtering on the next turn; refresh cleanly.
+                closeConversationOnlyUnsafe(keepCheckpoint = false)
+            }
+            val promptToks = estimateTokens(outgoingPrompt) + AttachmentCodec.estimateTokenCost(attachments)
+            val estGenToks = estimateTokens(finalThinking + outputText).coerceAtLeast(chunkCount).coerceAtLeast(1)
 
             var nativePrefill: Double? = null
             var nativeDecode: Double? = null
@@ -737,7 +1256,9 @@ class LiteRtLmRunner(private val context: Context) {
                     didCloneCheckpoint = didCloneCheckpoint,
                     nativeContextTokens = nativeCtxCount,
                     majorFaultDelta = majfltDelta,
-                    swapMb = memAfter.swapMb
+                    swapMb = memAfter.swapMb,
+                    thinkingSoFar = finalThinking,
+                    isThinking = false
                 )
             )
         }
@@ -832,10 +1353,7 @@ class LiteRtLmRunner(private val context: Context) {
                 closeChatSessionUnsafe()
                 onStatusEvent()
                 val specCfg = mapSpeculativeConfig(resolvedConfig)
-                val backend = when (effectiveBackend) {
-                    BackendMode.GPU -> Backend.GPU()
-                    else -> Backend.CPU(numOfThreads = resolvedConfig.cpuThreads)
-                }
+                val backend = resolveLiteRtBackend(effectiveBackend, resolvedConfig)
                 val engine = Engine(
                     EngineConfig(
                         modelPath = modelPath,
@@ -852,7 +1370,7 @@ class LiteRtLmRunner(private val context: Context) {
                     } else {
                         CpuAffinityHelper.restoreAllCores()
                     }
-                    engine.initialize()
+                    initializeEngineWithNpuGuard(engine, effectiveBackend, resolvedConfig, "serverChat")
                     if (shouldPinCpu) {
                         CpuAffinityHelper.applyMaskToSelf(resolvedConfig.cpuAffinityMask)
                     }
@@ -1082,10 +1600,7 @@ class LiteRtLmRunner(private val context: Context) {
                 closeChatSessionUnsafe()
                 onStatusEvent()
                 val specCfg = mapSpeculativeConfig(resolvedConfig)
-                val backend = when (effectiveBackend) {
-                    BackendMode.GPU -> Backend.GPU()
-                    else -> Backend.CPU(numOfThreads = resolvedConfig.cpuThreads)
-                }
+                val backend = resolveLiteRtBackend(effectiveBackend, resolvedConfig)
                 val engine = Engine(
                     EngineConfig(
                         modelPath = modelPath,
@@ -1102,7 +1617,7 @@ class LiteRtLmRunner(private val context: Context) {
                     } else {
                         CpuAffinityHelper.restoreAllCores()
                     }
-                    engine.initialize()
+                    initializeEngineWithNpuGuard(engine, effectiveBackend, resolvedConfig, "serverRaw")
                     if (shouldPinCpu) {
                         CpuAffinityHelper.applyMaskToSelf(resolvedConfig.cpuAffinityMask)
                     }
@@ -1237,7 +1752,7 @@ class LiteRtLmRunner(private val context: Context) {
 
     fun findExistingImportedModel(): ImportedModelInfo? {
         val file = modelsDir.listFiles()
-            ?.filter { it.isFile && it.length() > 1024L }
+            ?.filter { StorageCleanupManager.isValidMainModelFile(it) }
             ?.maxByOrNull { it.lastModified() }
             ?: return null
         return ImportedModelInfo(
@@ -1322,7 +1837,8 @@ class LiteRtLmRunner(private val context: Context) {
 
             modelsDir.listFiles()?.forEach { existing ->
                 if (existing.absolutePath != tempFile.absolutePath &&
-                    existing.absolutePath != destFile.absolutePath
+                    existing.absolutePath != destFile.absolutePath &&
+                    !StorageCleanupManager.isValidListeningModelFile(existing)
                 ) {
                     existing.delete()
                 }
@@ -1367,6 +1883,133 @@ class LiteRtLmRunner(private val context: Context) {
             ExperimentalFlags.useHwMaskingForNpu = true
             ExperimentalFlags.useHwCacheUpdateForNpu = true
             ExperimentalFlags.useHwPleForNpu = true
+        }
+    }
+
+    private fun resolveLiteRtBackend(effectiveBackend: BackendMode, config: TuningConfig): Backend {
+        return when (effectiveBackend) {
+            BackendMode.GPU -> Backend.GPU()
+            BackendMode.NPU -> {
+                val dispatchDir = MediaTekNpuProbe.resolveDispatchDir(context, config.npuDispatchSource)
+                val probe = MediaTekNpuProbe.scanEnvironment(context, config.npuDispatchSource)
+                if (!probe.activeDispatchHasSo) {
+                    val hint = if (config.npuDispatchSource == NpuDispatchSource.LOCAL_TMP_STAGED) {
+                        " or SELinux denied reading $dispatchDir. Switch Dispatch Source to Bundled APK (2.5.0) or copy libs to App-Private."
+                    } else {
+                        ". Rebuild with useLegacyPackaging = true and litert-npu-runtime-mediatek."
+                    }
+                    val msg = "Missing ${MediaTekNpuProbe.DISPATCH_SO} in $dispatchDir$hint"
+                    MediaTekNpuProbe.appendAbiLog("Backend.NPU", "ERROR", msg)
+                    throw IllegalStateException(msg)
+                }
+                if (!probe.hasAnySystemNeuronLib) {
+                    val msg = "No MediaTek NeuroPilot runtime found on this device (/system_ext/lib64 or /vendor/lib64/mt6897)."
+                    MediaTekNpuProbe.appendAbiLog("Backend.NPU", "ERROR", msg)
+                    throw IllegalStateException(msg)
+                }
+                MediaTekNpuProbe.appendAbiLog(
+                    "Backend.NPU",
+                    "INFO",
+                    "Using Backend.NPU(dispatchDir=$dispatchDir, source=${config.npuDispatchSource.name})"
+                )
+                Backend.NPU(nativeLibraryDir = dispatchDir)
+            }
+            else -> Backend.CPU(numOfThreads = config.cpuThreads)
+        }
+    }
+
+    private fun resolveVisionBackend(
+        effectiveBackend: BackendMode,
+        config: TuningConfig,
+        needVision: Boolean
+    ): Backend? {
+        if (!needVision) return null
+        if (config.offloadVisionAudioToNpu || effectiveBackend == BackendMode.NPU) {
+            val npuResult = runCatching { resolveLiteRtBackend(BackendMode.NPU, config) }
+            if (npuResult.isSuccess) {
+                MediaTekNpuProbe.appendAbiLog(
+                    "HybridVision",
+                    "INFO",
+                    "Vision tower routed to NPU (source=${config.npuDispatchSource.name})"
+                )
+                return npuResult.getOrNull()
+            }
+            val errMsg = npuResult.exceptionOrNull()?.message ?: "NPU dispatch unavailable"
+            MediaTekNpuProbe.appendAbiLog("HybridVision", "WARN", "Vision NPU fallback to GPU/CPU: $errMsg")
+            if (effectiveBackend == BackendMode.NPU) {
+                throw npuResult.exceptionOrNull()!!
+            }
+        }
+        return if (effectiveBackend == BackendMode.GPU) {
+            Backend.GPU()
+        } else {
+            Backend.CPU(numOfThreads = config.cpuThreads)
+        }
+    }
+
+    private fun resolveAudioBackend(
+        effectiveBackend: BackendMode,
+        config: TuningConfig,
+        needAudio: Boolean
+    ): Backend? {
+        if (!needAudio) return null
+        if (config.offloadVisionAudioToNpu || effectiveBackend == BackendMode.NPU) {
+            val npuResult = runCatching { resolveLiteRtBackend(BackendMode.NPU, config) }
+            if (npuResult.isSuccess) {
+                MediaTekNpuProbe.appendAbiLog(
+                    "HybridAudio",
+                    "INFO",
+                    "Audio tower routed to NPU (source=${config.npuDispatchSource.name})"
+                )
+                return npuResult.getOrNull()
+            }
+            val errMsg = npuResult.exceptionOrNull()?.message ?: "NPU dispatch unavailable"
+            MediaTekNpuProbe.appendAbiLog("HybridAudio", "WARN", "Audio NPU fallback to CPU: $errMsg")
+            if (effectiveBackend == BackendMode.NPU) {
+                throw npuResult.exceptionOrNull()!!
+            }
+        }
+        return Backend.CPU(numOfThreads = config.cpuThreads)
+    }
+
+    private fun initializeEngineWithNpuGuard(
+        engine: Engine,
+        effectiveBackend: BackendMode,
+        config: TuningConfig,
+        contextTag: String,
+        usesMultimodalNpu: Boolean = false
+    ) {
+        if (effectiveBackend == BackendMode.NPU || usesMultimodalNpu) {
+            val dispatchDir = MediaTekNpuProbe.resolveDispatchDir(context, config.npuDispatchSource)
+            val modeLabel = if (effectiveBackend == BackendMode.NPU) "Backend.NPU" else "$effectiveBackend+MultimodalNPU"
+            MediaTekNpuProbe.appendAbiLog(
+                contextTag,
+                "INFO",
+                "Engine.initialize($modeLabel) dispatchDir=$dispatchDir"
+            )
+            MediaTekNpuProbe.markNativeStep(
+                context,
+                "Engine.initialize($modeLabel) [$contextTag] dir=$dispatchDir"
+            )
+            try {
+                engine.initialize()
+                MediaTekNpuProbe.appendAbiLog(contextTag, "OK", "Engine.initialize($modeLabel) succeeded")
+            } catch (t: Throwable) {
+                val cls = MediaTekNpuProbe.classifyAbiOrDelegateError(t)
+                MediaTekNpuProbe.appendAbiLog(
+                    contextTag,
+                    "ERROR",
+                    "[${cls.category}] ${cls.headline}: ${t.localizedMessage ?: t.javaClass.simpleName} | ${cls.remediation}"
+                )
+                throw IllegalStateException(
+                    "${cls.headline}: ${t.localizedMessage ?: t.javaClass.simpleName}. ${cls.remediation}",
+                    t
+                )
+            } finally {
+                MediaTekNpuProbe.clearNativeStep(context)
+            }
+        } else {
+            engine.initialize()
         }
     }
 
@@ -1454,6 +2097,26 @@ class LiteRtLmRunner(private val context: Context) {
                 snapStart = snapStart,
                 onProgress = onProgress
             )
+
+            BackendMode.NPU -> {
+                val npuCfg = HybridOptimizer.resolveNpuConfig(config)
+                applyNativeEngineFlags(npuCfg, hasNeuroPilot = true)
+                CpuAffinityHelper.restoreAllCores()
+                val npuBackend = resolveLiteRtBackend(BackendMode.NPU, npuCfg)
+                executeSingleEngine(
+                    modelPath = modelPath,
+                    mode = BackendMode.NPU,
+                    backend = npuBackend,
+                    prompt = prompt,
+                    promptTokensEst = promptTokensEst,
+                    config = npuCfg,
+                    snapStart = snapStart,
+                    handoffMs = null,
+                    forceRawSession = true,
+                    useGreedySampler = true,
+                    onProgress = onProgress
+                )
+            }
         }
     }
 
@@ -1502,7 +2165,7 @@ class LiteRtLmRunner(private val context: Context) {
             if (shouldPinCpu) {
                 CpuAffinityHelper.applyMaskToSelf(config.cpuAffinityMask)
             }
-            engine.initialize()
+            initializeEngineWithNpuGuard(engine, mode, config, "executeSingleEngine")
             if (shouldPinCpu) {
                 // Pin spawned XNNPACK/YNNPACK threadpool workers strictly to Dimensity 8300-Ultra big cores
                 CpuAffinityHelper.applyMaskToSelf(config.cpuAffinityMask)
@@ -1537,7 +2200,16 @@ class LiteRtLmRunner(private val context: Context) {
                     false
                 )
                 engine.createSession(sessionCfg).use { session ->
-                    session.runPrefill(listOf(InputData.Text(prompt)))
+                    if (mode == BackendMode.NPU) {
+                        MediaTekNpuProbe.markNativeStep(context, "Session.runPrefill(Backend.NPU)")
+                    }
+                    try {
+                        session.runPrefill(listOf(InputData.Text(prompt)))
+                    } finally {
+                        if (mode == BackendMode.NPU) {
+                            MediaTekNpuProbe.clearNativeStep(context)
+                        }
+                    }
                     currentCoroutineContext().ensureActive()
                     val prefillDoneNs = System.nanoTime()
                     firstTokenNs = prefillDoneNs
@@ -1550,22 +2222,31 @@ class LiteRtLmRunner(private val context: Context) {
                             handoffMs = handoffMs
                         )
                     )
-                    session.runDecodeAsync().collect { chunk ->
-                        currentCoroutineContext().ensureActive()
-                        if (chunk.isNotEmpty()) {
-                            lastTokenNs = System.nanoTime()
-                            outputBuilder.append(chunk)
-                            chunkCount++
-                            onProgress(
-                                InferenceProgress(
-                                    phase = SlotRunPhase.DECODING,
-                                    textSoFar = outputBuilder.toString(),
-                                    generatedTokens = estimateTokens(outputBuilder.toString()).coerceAtLeast(chunkCount),
-                                    loadTimeMs = wallLoadMs,
-                                    ttftMs = ttftSoFarMs,
-                                    handoffMs = handoffMs
+                    if (mode == BackendMode.NPU) {
+                        MediaTekNpuProbe.markNativeStep(context, "Session.runDecodeAsync(Backend.NPU)")
+                    }
+                    try {
+                        session.runDecodeAsync().collect { chunk ->
+                            currentCoroutineContext().ensureActive()
+                            if (chunk.isNotEmpty()) {
+                                lastTokenNs = System.nanoTime()
+                                outputBuilder.append(chunk)
+                                chunkCount++
+                                onProgress(
+                                    InferenceProgress(
+                                        phase = SlotRunPhase.DECODING,
+                                        textSoFar = outputBuilder.toString(),
+                                        generatedTokens = estimateTokens(outputBuilder.toString()).coerceAtLeast(chunkCount),
+                                        loadTimeMs = wallLoadMs,
+                                        ttftMs = ttftSoFarMs,
+                                        handoffMs = handoffMs
+                                    )
                                 )
-                            )
+                            }
+                        }
+                    } finally {
+                        if (mode == BackendMode.NPU) {
+                            MediaTekNpuProbe.clearNativeStep(context)
                         }
                     }
 

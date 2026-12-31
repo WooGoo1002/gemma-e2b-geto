@@ -439,6 +439,7 @@ fun ServerScreen(
                                     BackendMode.CPU -> "CPU ${tuningConfig.cpuThreads}T"
                                     BackendMode.GPU -> "GPU Mali OpenCL"
                                     BackendMode.HYBRID -> "Hybrid (GPU Pre -> CPU)"
+                                    BackendMode.NPU -> "NPU 780 (MT6897)"
                                 }
                                 FilterChip(
                                     selected = serverConfig.backendMode == mode,
@@ -454,6 +455,12 @@ fun ServerScreen(
                         if (serverConfig.backendMode == BackendMode.HYBRID) {
                             Text(
                                 text = "Hybrid keeps the tuned ${tuningConfig.cpuThreads}T big-core CPU engine warm for instant back-to-back replies (LiteRT-LM 0.21.0 cannot share a live GPU->CPU KV cache). Arena still benchmarks the full split.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colorScheme.primary
+                            )
+                        } else if (serverConfig.backendMode == BackendMode.NPU) {
+                            Text(
+                                text = "NPU 780 dispatches through libLiteRtDispatch_MediaTek.so. Requires an MT6897 NeuroPilot AOT .litertlm bundle (or CompilerPlugin compatibility).",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = colorScheme.primary
                             )

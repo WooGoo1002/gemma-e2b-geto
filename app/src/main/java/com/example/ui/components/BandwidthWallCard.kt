@@ -11,6 +11,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.Undo
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.WarningAmber
@@ -18,6 +19,7 @@ import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -29,6 +31,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.example.engine.HybridOptimizer
 import com.example.R
 import com.example.model.BandwidthMetrics
 import com.example.model.HardwareSnapshot
@@ -51,9 +54,11 @@ fun BandwidthWallCard(
     contextTokensUsed: Int,
     hasSpeculativeSupport: Boolean,
     majorFaultDelta: Long,
+    canUndoBandwidth: Boolean = false,
     onToggleKvClone: () -> Unit,
     onToggleL3TopKGuard: () -> Unit,
     onApplyBandwidthMax: () -> Unit,
+    onUndoBandwidth: () -> Unit = {},
     modifier: Modifier = Modifier
 ) {
     val colorScheme = MaterialTheme.colorScheme
@@ -264,6 +269,28 @@ fun BandwidthWallCard(
                         stringResource(R.string.btn_apply_bw_max)
                     }
                 )
+            }
+
+            if (canUndoBandwidth || HybridOptimizer.isBandwidthOptimizationActive(tuningConfig)) {
+                OutlinedButton(
+                    onClick = onUndoBandwidth,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("undo_bandwidth_button")
+                ) {
+                    Icon(
+                        imageVector = Icons.AutoMirrored.Rounded.Undo,
+                        contentDescription = null,
+                        modifier = Modifier.size(18.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = stringResource(
+                            if (canUndoBandwidth) R.string.btn_undo_bw else R.string.btn_revert_bw_baseline
+                        )
+                    )
+                }
             }
         }
     }

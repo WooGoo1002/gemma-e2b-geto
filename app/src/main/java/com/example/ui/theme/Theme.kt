@@ -5,53 +5,12 @@ import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Shapes
-import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.dynamicDarkColorScheme
 import androidx.compose.material3.dynamicLightColorScheme
-import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
-
-private val FallbackDarkScheme = darkColorScheme(
-    primary = FallbackPrimaryDark,
-    onPrimary = FallbackOnPrimaryDark,
-    primaryContainer = FallbackPrimaryContainerDark,
-    onPrimaryContainer = FallbackOnPrimaryContainerDark,
-    secondary = FallbackSecondaryDark,
-    onSecondary = FallbackOnSecondaryDark,
-    secondaryContainer = FallbackSecondaryContainerDark,
-    onSecondaryContainer = FallbackOnSecondaryContainerDark,
-    tertiary = FallbackTertiaryDark,
-    onTertiary = FallbackOnTertiaryDark,
-    tertiaryContainer = FallbackTertiaryContainerDark,
-    onTertiaryContainer = FallbackOnTertiaryContainerDark,
-    background = FallbackBackgroundDark,
-    surface = FallbackSurfaceDark,
-    surfaceVariant = FallbackSurfaceVariantDark,
-    onSurface = FallbackOnSurfaceDark,
-    onSurfaceVariant = FallbackOnSurfaceVariantDark
-)
-
-private val FallbackLightScheme = lightColorScheme(
-    primary = FallbackPrimaryLight,
-    onPrimary = FallbackOnPrimaryLight,
-    primaryContainer = FallbackPrimaryContainerLight,
-    onPrimaryContainer = FallbackOnPrimaryContainerLight,
-    secondary = FallbackSecondaryLight,
-    onSecondary = FallbackOnSecondaryLight,
-    secondaryContainer = FallbackSecondaryContainerLight,
-    onSecondaryContainer = FallbackOnSecondaryContainerLight,
-    tertiary = FallbackTertiaryLight,
-    onTertiary = FallbackOnTertiaryLight,
-    tertiaryContainer = FallbackTertiaryContainerLight,
-    onTertiaryContainer = FallbackOnTertiaryContainerLight,
-    background = FallbackBackgroundLight,
-    surface = FallbackSurfaceLight,
-    surfaceVariant = FallbackSurfaceVariantLight,
-    onSurface = FallbackOnSurfaceLight,
-    onSurfaceVariant = FallbackOnSurfaceVariantLight
-)
+import com.example.model.AppColorTheme
 
 val EdgeTuneShapes = Shapes(
     small = RoundedCornerShape(10.dp),
@@ -63,16 +22,15 @@ val EdgeTuneShapes = Shapes(
 @Composable
 fun EdgeTuneTheme(
     darkTheme: Boolean = isSystemInDarkTheme(),
-    dynamicColor: Boolean = true,
+    colorTheme: AppColorTheme = AppColorTheme.DYNAMIC,
     content: @Composable () -> Unit
 ) {
     val context = LocalContext.current
     val colorScheme = when {
-        dynamicColor && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
+        colorTheme == AppColorTheme.DYNAMIC && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S -> {
             if (darkTheme) dynamicDarkColorScheme(context) else dynamicLightColorScheme(context)
         }
-        darkTheme -> FallbackDarkScheme
-        else -> FallbackLightScheme
+        else -> paletteFor(colorTheme, darkTheme)
     }
 
     MaterialTheme(

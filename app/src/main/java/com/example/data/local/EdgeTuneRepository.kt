@@ -1,7 +1,9 @@
 package com.example.data.local
 
 import com.example.model.AlternativeSwipeCodec
+import com.example.model.RoleplayBoostStyle
 import com.example.model.SwipeMetric
+import com.example.model.WebSourceRef
 import kotlinx.coroutines.flow.Flow
 
 class EdgeTuneRepository(private val dao: EdgeTuneDao) {
@@ -72,6 +74,26 @@ class EdgeTuneRepository(private val dao: EdgeTuneDao) {
     suspend fun updateCharacterTemperature(id: String, temp: Float?) =
         dao.updateCharacterTemperature(id, temp, System.currentTimeMillis())
 
+    suspend fun updateCharacterFileSending(id: String, enabled: Boolean) =
+        dao.updateCharacterFileSending(id, enabled, System.currentTimeMillis())
+
+    suspend fun updateCharacterVoiceSettings(
+        id: String,
+        presetId: String?,
+        pitch: Float?,
+        rate: Float?,
+        voiceName: String?,
+        skipActions: Boolean
+    ) = dao.updateCharacterVoiceSettings(
+        id = id,
+        presetId = presetId,
+        pitch = pitch,
+        rate = rate,
+        voiceName = voiceName,
+        skipActions = skipActions,
+        updatedAtMs = System.currentTimeMillis()
+    )
+
     suspend fun addCharacterMessage(msg: CharacterMessageEntity): Long = dao.insertCharacterMessage(msg)
 
     suspend fun addCharacterMessages(msgs: List<CharacterMessageEntity>) = dao.insertCharacterMessages(msgs)
@@ -87,7 +109,8 @@ class EdgeTuneRepository(private val dao: EdgeTuneDao) {
         isError: Boolean,
         alternatives: List<String>,
         activeIndex: Int,
-        metrics: List<SwipeMetric>
+        metrics: List<SwipeMetric>,
+        thinkingText: String? = null
     ) {
         val safeAlts = if (alternatives.isEmpty()) listOf(content) else alternatives
         val safeIdx = activeIndex.coerceIn(0, safeAlts.lastIndex)
@@ -102,7 +125,8 @@ class EdgeTuneRepository(private val dao: EdgeTuneDao) {
             isError = isError,
             alternativesJson = AlternativeSwipeCodec.encodeAlternatives(safeAlts),
             activeAlternativeIndex = safeIdx,
-            alternativesMetaJson = AlternativeSwipeCodec.encodeMetrics(metrics)
+            alternativesMetaJson = AlternativeSwipeCodec.encodeMetrics(metrics),
+            thinkingText = thinkingText
         )
     }
 
@@ -118,6 +142,92 @@ class EdgeTuneRepository(private val dao: EdgeTuneDao) {
         dao.clearMessagesForSession(characterId, sessionId)
 
     suspend fun clearCharacterMessages(characterId: String) = dao.clearMessagesForCharacter(characterId)
+
+    suspend fun updateCharacterRoleplayBoost(
+        characterId: String,
+        enabled: Boolean?,
+        style: RoleplayBoostStyle?,
+        sceneGrounding: Boolean?,
+        antiSlop: Boolean?,
+        creativeSampler: Boolean?
+    ) = dao.updateCharacterRoleplayBoost(
+        id = characterId,
+        enabled = enabled,
+        style = style?.name,
+        sceneGrounding = sceneGrounding,
+        antiSlop = antiSlop,
+        creativeSampler = creativeSampler,
+        updatedAtMs = System.currentTimeMillis()
+    )
+
+    // Standard AI Chat History
+    val aiChatSessions: Flow<List<AiChatSessionEntity>> = dao.observeAiChatSessions()
+    val allAiChatMessages: Flow<List<AiChatMessageEntity>> = dao.observeAllAiChatMessages()
+
+    fun observeAiChatMessages(sessionId: String): Flow<List<AiChatMessageEntity>> =
+        dao.observeAiChatMessages(sessionId)
+
+    suspend fun getAiChatSessions(): List<AiChatSessionEntity> = dao.getAiChatSessions()
+
+    suspend fun getAiChatSessionById(sessionId: String): AiChatSessionEntity? =
+        dao.getAiChatSessionById(sessionId)
+
+    suspend fun saveAiChatSession(session: AiChatSessionEntity) = dao.upsertAiChatSession(session)
+
+    suspend fun renameAiChatSession(sessionId: String, title: String) =
+        dao.renameAiChatSession(sessionId, title.trim().ifEmpty { "New Chat" }, System.currentTimeMillis())
+
+    suspend fun touchAiChatSession(sessionId: String, timestampMs: Long = System.currentTimeMillis()) =
+        dao.touchAiChatSession(sessionId, timestampMs)
+
+    suspend fun deleteAiChatSession(sessionId: String) {
+        dao.deleteAiChatMessagesBySessionId(sessionId)
+        dao.deleteAiChatSessionById(sessionId)
+    }
+
+    suspend fun getAiChatMessages(sessionId: String): List<AiChatMessageEntity> =
+        dao.getAiChatMessages(sessionId)
+
+    suspend fun getAiChatMessageById(id: Long): AiChatMessageEntity? =
+        dao.getAiChatMessageById(id)
+
+    suspend fun addAiChatMessage(msg: AiChatMessageEntity): Long = dao.insertAiChatMessage(msg)
+
+    suspend fun updateAiChatMessageFull(
+        id: Long,
+        content: String,
+        backendMode: String?,
+        decodeTps: Double?,
+        prefillTps: Double?,
+        ttftMs: Long?,
+        tokenCount: Int?,
+        isError: Boolean,
+        alternatives: List<String>,
+        activeIndex: Int,
+        metrics: List<SwipeMetric>,
+        sources: List<WebSourceRef>,
+        thinkingText: String? = null
+    ) {
+        val safeAlts = if (alternatives.isEmpty()) listOf(content) else alternatives
+        val safeIdx = activeIndex.coerceIn(0, safeAlts.lastIndex)
+        dao.updateAiChatMessageFull(
+            id = id,
+            content = content,
+            backendMode = backendMode,
+            decodeTps = decodeTps,
+            prefillTps = prefillTps,
+            ttftMs = ttftMs,
+            tokenCount = tokenCount,
+            isError = isError,
+            alternativesJson = AlternativeSwipeCodec.encodeAlternatives(safeAlts),
+            activeAlternativeIndex = safeIdx,
+            alternativesMetaJson = AlternativeSwipeCodec.encodeMetrics(metrics),
+            sourcesJson = WebSourceCodec.encode(sources),
+            thinkingText = thinkingText
+        )
+    }
+
+    suspend fun deleteAiChatMessage(id: Long) = dao.deleteAiChatMessageById(id)
 
     suspend fun seedBuiltInPresetsIfNeeded() {
         if (dao.presetCount() > 0) return
