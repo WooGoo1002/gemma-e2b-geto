@@ -351,6 +351,16 @@ class SettingsStore(context: Context) {
         prefs.edit().putBoolean(KEY_CALL_SHOW_CAPTIONS, show).apply()
     }
 
+    fun loadCharacterFolderUri(): String? =
+        prefs.getString(KEY_CHARACTER_FOLDER_URI, null)?.takeIf { it.isNotBlank() }
+
+    fun saveCharacterFolderUri(uri: String?) {
+        val editor = prefs.edit()
+        if (uri.isNullOrBlank()) editor.remove(KEY_CHARACTER_FOLDER_URI)
+        else editor.putString(KEY_CHARACTER_FOLDER_URI, uri)
+        editor.apply()
+    }
+
     fun loadLiveMonitorConfig(): LiveMonitorConfig {
         val d = LiveMonitorConfig()
         return LiveMonitorConfig(
@@ -466,6 +476,7 @@ class SettingsStore(context: Context) {
         private const val KEY_CALL_BARGE_IN = "call_barge_in_enabled"
         private const val KEY_CALL_FILLER = "call_filler_enabled"
         private const val KEY_CALL_SHOW_CAPTIONS = "call_show_captions"
+        private const val KEY_CHARACTER_FOLDER_URI = "character_cards_folder_uri"
         const val DEFAULT_CHAT_FONT_SIZE_SP = 16
     }
 }

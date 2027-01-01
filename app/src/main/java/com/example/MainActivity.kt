@@ -84,8 +84,11 @@ import com.example.model.CallVoiceSettings
 import com.example.model.CharacterCardCodec
 import com.example.model.ChatExportFormat
 import com.example.model.ChatHistoryExporter
+import com.example.ui.components.CharacterFolderBrowserDialog
 import com.example.ui.components.ExportConversationDialog
+import com.example.ui.components.ImportCharacterChoiceDialog
 import com.example.ui.components.VoiceTuningSheet
+import com.example.util.CharacterFolderScanner
 import com.example.ui.screens.AiChatHistoryScreen
 import com.example.ui.screens.ArenaScreen
 import com.example.ui.screens.CallModeScreen
@@ -163,6 +166,9 @@ private fun EdgeTuneRoot(
     var showAiChatHistory by rememberSaveable { mutableStateOf(false) }
     var showCharacterHistory by rememberSaveable { mutableStateOf(false) }
     var showCardEditor by remember { mutableStateOf(false) }
+    var showImportChoiceDialog by remember { mutableStateOf(false) }
+    var showFolderBrowserDialog by remember { mutableStateOf(false) }
+    var importingFolderUri by remember { mutableStateOf<android.net.Uri?>(null) }
     var editingCard by remember { mutableStateOf<CharacterCardEntity?>(null) }
     var pendingExportCard by remember { mutableStateOf<CharacterCardEntity?>(null) }
     var exportDialogTarget by remember { mutableStateOf<PendingChatExport?>(null) }
@@ -234,6 +240,11 @@ private fun EdgeTuneRoot(
     val chatFontSizeSp by vm.chatFontSizeSp.collectAsStateWithLifecycle()
     val liveMonitorConfig by vm.liveMonitorConfig.collectAsStateWithLifecycle()
     val arenaLiveStats by vm.arenaLiveStats.collectAsStateWithLifecycle()
+    val characterFolderUri by vm.characterFolderUri.collectAsStateWithLifecycle()
+    val folderCards by vm.folderCards.collectAsStateWithLifecycle()
+    val isScanningFolder by vm.isScanningFolder.collectAsStateWithLifecycle()
+    val folderScanProgress by vm.folderScanProgress.collectAsStateWithLifecycle()
+    val folderScanError by vm.folderScanError.collectAsStateWithLifecycle()
     val appThemeMode by vm.appThemeMode.collectAsStateWithLifecycle()
     val appColorTheme by vm.appColorTheme.collectAsStateWithLifecycle()
     val webSearchEnabled by vm.webSearchEnabled.collectAsStateWithLifecycle()
@@ -389,6 +400,15 @@ private fun EdgeTuneRoot(
                     showTopToast(err.localizedMessage ?: "Failed to import card.")
                 }
             }
+        }
+    }
+
+    val importFolderPicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenDocumentTree()
+    ) { treeUri ->
+        if (treeUri != null) {
+            vm.setCharacterFolderUriAndScan(treeUri)
+            showFolderBrowserDialog = true
         }
     }
 
@@ -1176,7 +1196,7 @@ private fun EdgeTuneRoot(
                                                 showCardEditor = true
                                             },
                                             onImportCharacter = {
-                                                importCardPicker.launch(arrayOf("image/png", "application/json", "*/*"))
+                                                showImportChoiceDialog = true
                                             },
                                             onExportJson = { card ->
                                                 pendingExportCard = card
@@ -1328,6 +1348,69 @@ private fun EdgeTuneRoot(
                     editingCard = null
                 }
             }
+        )
+    }
+
+    val savedFolderName = remember(characterFolderUri) {
+        characterFolderUri?.let { raw ->
+            runCatching {
+                CharacterFolderScanner.resolveFolderDisplayName(context, android.net.Uri.parse(raw))
+            }.getOrNull()
+        }
+    }
+
+    if (showImportChoiceDialog) {
+        ImportCharacterChoiceDialog(
+            savedFolderName = savedFolderName,
+            onPickSingleFile = {
+                showImportChoiceDialog = false
+                importCardPicker.launch(arrayOf("image/png", "application/json", "*/*"))
+            },
+            onOpenSavedFolder = {
+                showImportChoiceDialog = false
+                showFolderBrowserDialog = true
+                vm.rescanCharacterFolder()
+            },
+            onPickNewFolder = {
+                showImportChoiceDialog = false
+                importFolderPicker.launch(null)
+            },
+            onDismiss = { showImportChoiceDialog = false }
+        )
+    }
+
+    if (showFolderBrowserDialog) {
+        val existingNames = remember(characters) {
+            characters.map { it.name.trim().lowercase() }.toSet()
+        }
+        CharacterFolderBrowserDialog(
+            folderName = savedFolderName ?: "Card Folder",
+            maxContextTokens = tuningConfig.maxContextTokens,
+            entries = folderCards,
+            existingCharacterNames = existingNames,
+            isScanning = isScanningFolder,
+            scannedFiles = folderScanProgress.first,
+            foundCards = folderScanProgress.second,
+            errorMessage = folderScanError,
+            importingUri = importingFolderUri,
+            onChangeFolder = {
+                importFolderPicker.launch(null)
+            },
+            onRefresh = {
+                vm.rescanCharacterFolder()
+            },
+            onImportEntry = { entry ->
+                importingFolderUri = entry.documentUri
+                vm.importCharacterFromUri(entry.documentUri) { result ->
+                    importingFolderUri = null
+                    result.onSuccess { card ->
+                        showTopToast("$cardImportedMsg: ${card.name}")
+                    }.onFailure { err ->
+                        showTopToast(err.localizedMessage ?: "Failed to import card.")
+                    }
+                }
+            },
+            onDismiss = { showFolderBrowserDialog = false }
         )
     }
 

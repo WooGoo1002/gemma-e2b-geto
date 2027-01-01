@@ -261,8 +261,8 @@ object HybridOptimizer {
     )
 
     private val WARM_GENTLE_BEAT_REGEX = Regex(
-        """\b(cuddle|hug|snuggle|cozy|gentle|soft|calm|warm|sweet|tea|coffee|curry|cook|eat|dinner|""" +
-            """sleep|rest|nap|smile|headpat|pat|comfort|quiet|peaceful|relax|home|safe|thank|love|cute)\b""",
+        """\b(cuddle|hug|snuggle|cozy|gentle|gently|soft|softly|calm|warm|sweet|tea|coffee|curry|cook|eat|dinner|""" +
+            """sleep|rest|nap|smile|headpat|pat|comfort|quiet|quietly|peaceful|relax|unwind|home|safe|thank|love|cute)\b""",
         RegexOption.IGNORE_CASE
     )
 

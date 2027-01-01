@@ -80,6 +80,8 @@ import com.example.model.TranscribeRecordMode
 import com.example.model.TuningConfig
 import com.example.server.LocalServerService
 import com.example.util.AttachmentProcessor
+import com.example.util.CharacterFolderScanner
+import com.example.util.FolderCardEntry
 import com.example.util.StorageBreakdown
 import com.example.util.StorageCleanupManager
 import com.example.util.StorageCleanupResult
@@ -265,6 +267,23 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
 
     private val _arenaLiveStats = MutableStateFlow(LiveTokenStats())
     val arenaLiveStats: StateFlow<LiveTokenStats> = _arenaLiveStats.asStateFlow()
+
+    private val _characterFolderUri = MutableStateFlow(settingsStore.loadCharacterFolderUri())
+    val characterFolderUri: StateFlow<String?> = _characterFolderUri.asStateFlow()
+
+    private val _folderCards = MutableStateFlow<List<FolderCardEntry>>(emptyList())
+    val folderCards: StateFlow<List<FolderCardEntry>> = _folderCards.asStateFlow()
+
+    private val _isScanningFolder = MutableStateFlow(false)
+    val isScanningFolder: StateFlow<Boolean> = _isScanningFolder.asStateFlow()
+
+    private val _folderScanProgress = MutableStateFlow(0 to 0)
+    val folderScanProgress: StateFlow<Pair<Int, Int>> = _folderScanProgress.asStateFlow()
+
+    private val _folderScanError = MutableStateFlow<String?>(null)
+    val folderScanError: StateFlow<String?> = _folderScanError.asStateFlow()
+
+    private var folderScanJob: Job? = null
 
     fun updateLiveMonitorConfig(transform: (LiveMonitorConfig) -> LiveMonitorConfig) {
         val next = transform(_liveMonitorConfig.value)
@@ -2461,6 +2480,50 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
         }
     }
 
+    fun setCharacterFolderUriAndScan(treeUri: Uri) {
+        val app = getApplication<Application>()
+        runCatching {
+            app.contentResolver.takePersistableUriPermission(
+                treeUri,
+                Intent.FLAG_GRANT_READ_URI_PERMISSION
+            )
+        }
+        val uriStr = treeUri.toString()
+        _characterFolderUri.value = uriStr
+        settingsStore.saveCharacterFolderUri(uriStr)
+        rescanCharacterFolder(treeUri)
+    }
+
+    fun rescanCharacterFolder(explicitUri: Uri? = null) {
+        val uri = explicitUri ?: _characterFolderUri.value?.let { Uri.parse(it) } ?: return
+        folderScanJob?.cancel()
+        folderScanJob = viewModelScope.launch {
+            _isScanningFolder.value = true
+            _folderScanError.value = null
+            _folderScanProgress.value = 0 to 0
+            try {
+                val scanned = CharacterFolderScanner.scanFolder(
+                    context = getApplication(),
+                    treeUri = uri,
+                    userName = _userPersonaName.value,
+                    maxContextTokens = _tuningConfig.value.maxContextTokens,
+                    onProgress = { checked, found ->
+                        _folderScanProgress.value = checked to found
+                    }
+                )
+                _folderCards.value = scanned
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (e: Throwable) {
+                _folderScanError.value = e.localizedMessage
+                    ?: "Could not read this folder. Please select it again."
+                _folderCards.value = emptyList()
+            } finally {
+                _isScanningFolder.value = false
+            }
+        }
+    }
+
     fun exportCharacterJsonToUri(card: CharacterCardEntity, uri: Uri, onResult: (Result<Unit>) -> Unit) {
         viewModelScope.launch {
             val result = withContext(Dispatchers.IO) {
@@ -3509,11 +3572,35 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
         stopChat()
         stopCharacterChat()
 
+        val backend = _chatBackend.value
+        val config = _tuningConfig.value.copy(enableThinking = false)
+        val priorHistory = _chatMessages.value
+            .filter { !it.isError && it.text.isNotBlank() && !it.isStreaming }
+            .map { (if (it.role == ChatRole.ASSISTANT) "assistant" else "user") to it.text }
+        val sessionId = _activeAiSessionId.value
+        val callAppendix = CallTurnBudget.buildCallSystemAppendix(
+            isCharacterMode = false,
+            maxTokens = 160,
+            includeTurnLengthHint = false
+        )
+
         voiceCall.startCall(
             target = CallTarget.TempChat,
             voiceSettings = _tempCallVoice.value,
             bargeIn = _callBargeInEnabled.value,
-            fillerCue = _callFillerEnabled.value
+            fillerCue = _callFillerEnabled.value,
+            prepareBeforeListening = { onStatus ->
+                runner.preloadCallSession(
+                    modelPath = ready.localPath,
+                    backendMode = backend,
+                    config = config,
+                    ownerKey = "ai_chat_${sessionId ?: "temp"}",
+                    systemInstruction = callAppendix,
+                    initialHistory = priorHistory,
+                    isRoleplayMode = false,
+                    onStatus = onStatus
+                )
+            }
         ) { userText, maxOutputTokens, onDelta, onTtft ->
             executeTempCallTurn(ready, userText, maxOutputTokens, onDelta, onTtft)
         }
@@ -3532,11 +3619,66 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
         stopCharacterChat()
 
         val voiceSettings = CallVoiceSettings.forCharacter(card)
+        val backend = _chatBackend.value
         voiceCall.startCall(
             target = CallTarget.Character(card.id, card.name, card.avatarPath),
             voiceSettings = voiceSettings,
             bargeIn = _callBargeInEnabled.value,
-            fillerCue = _callFillerEnabled.value
+            fillerCue = _callFillerEnabled.value,
+            prepareBeforeListening = { onStatus ->
+                onStatus("Loading ${card.name}'s history…")
+                val sessionId = _activeSessionId.value ?: ensureActiveSession(card.id).also {
+                    if (_activeCharacterId.value == card.id) _activeSessionId.value = it
+                }
+                val latestCard = repository.getCharacterById(card.id) ?: card
+                val session = repository.getSessionById(sessionId)
+                val existingMsgs = repository.getSessionMessages(card.id, sessionId)
+                val priorHistory = existingMsgs
+                    .filter { !it.isError && it.content.isNotBlank() }
+                    .map { it.role to it.content }
+                val pinnedPairs = existingMsgs
+                    .filter { it.isPinned && !it.isError && it.content.isNotBlank() }
+                    .map { it.role to it.content }
+                val resolvedRp = resolveEffectiveRoleplayBoost(latestCard, _tuningConfig.value)
+                val baseSysPrompt = CharacterCardCodec.buildSystemPrompt(
+                    card = latestCard,
+                    userName = _userPersonaName.value,
+                    userPersonaDescription = _userPersonaDescription.value,
+                    memoryNote = session?.memoryNote.orEmpty(),
+                    pinnedMessages = pinnedPairs,
+                    rpBoostEnabled = resolvedRp.enabled,
+                    rpBoostStyle = resolvedRp.style,
+                    rpSceneGrounding = resolvedRp.sceneGrounding,
+                    rpAntiSlop = resolvedRp.antiSlop,
+                    rpInitiative = resolvedRp.initiative,
+                    rpNsfw = resolvedRp.nsfw,
+                    rpDynamic = resolvedRp.dynamic,
+                    isCallMode = true
+                )
+                val callAppendix = CallTurnBudget.buildCallSystemAppendix(
+                    isCharacterMode = true,
+                    maxTokens = 192,
+                    characterName = latestCard.name,
+                    includeTurnLengthHint = false
+                )
+                val sysPrompt = "$baseSysPrompt\n\n$callAppendix"
+                val effectiveConfig = resolvedRp.applyTo(_tuningConfig.value).copy(
+                    enableThinking = false,
+                    temperature = (latestCard.temperatureOverride ?: _tuningConfig.value.temperature).coerceIn(0f, 2f),
+                    topP = latestCard.topPOverride ?: _tuningConfig.value.topP,
+                    topK = latestCard.topKOverride ?: _tuningConfig.value.topK
+                )
+                runner.preloadCallSession(
+                    modelPath = ready.localPath,
+                    backendMode = backend,
+                    config = effectiveConfig,
+                    ownerKey = "char_${card.id}_$sessionId",
+                    systemInstruction = sysPrompt,
+                    initialHistory = priorHistory,
+                    isRoleplayMode = true,
+                    onStatus = onStatus
+                )
+            }
         ) { userText, maxOutputTokens, onDelta, onTtft ->
             executeCharacterCallTurn(ready, card.id, userText, maxOutputTokens, onDelta, onTtft)
         }
@@ -3608,7 +3750,8 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
 
         val callPromptAppendix = CallTurnBudget.buildCallSystemAppendix(
             isCharacterMode = false,
-            maxTokens = maxOutputTokens
+            maxTokens = maxOutputTokens,
+            includeTurnLengthHint = false
         )
         val turnPlan = FrontierPromptOptimizer.buildTurnPlan(
             prompt = userText,
@@ -3618,6 +3761,7 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
         )
         val sysInstruction = listOfNotNull(turnPlan.systemInstruction, callPromptAppendix)
             .joinToString("\n\n")
+        val paceHint = CallTurnBudget.buildCallTurnPaceHint(maxOutputTokens)
 
         var prevLen = 0
         var latestText = ""
@@ -3635,6 +3779,7 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
                 config = config,
                 ownerKey = "ai_chat_$sessionId",
                 systemInstruction = sysInstruction,
+                ephemeralSuffix = paceHint,
                 initialHistory = priorHistory,
                 samplerOverride = turnPlan.samplerOverride,
                 maxOutputTokens = maxOutputTokens
@@ -3771,12 +3916,14 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
             rpAntiSlop = resolvedRp.antiSlop,
             rpInitiative = resolvedRp.initiative,
             rpNsfw = resolvedRp.nsfw,
-            rpDynamic = resolvedRp.dynamic
+            rpDynamic = resolvedRp.dynamic,
+            isCallMode = true
         )
         val callAppendix = CallTurnBudget.buildCallSystemAppendix(
             isCharacterMode = true,
             maxTokens = maxOutputTokens,
-            characterName = card.name
+            characterName = card.name,
+            includeTurnLengthHint = false
         )
         val sysPrompt = "$baseSysPrompt\n\n$callAppendix"
         val effectiveConfig = resolvedRp.applyTo(_tuningConfig.value).copy(
@@ -3795,8 +3942,11 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
             rpInitiative = resolvedRp.initiative,
             rpNsfw = resolvedRp.nsfw,
             rpDynamic = resolvedRp.dynamic,
-            latestUserMessage = userText
+            latestUserMessage = userText,
+            isCallMode = true
         )
+        val paceHint = CallTurnBudget.buildCallTurnPaceHint(maxOutputTokens)
+        val combinedSuffix = listOfNotNull(callDepthZeroCue, paceHint).joinToString(" ")
 
         var prevLen = 0
         var latestText = ""
@@ -3814,8 +3964,9 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
                 config = effectiveConfig,
                 ownerKey = "char_${characterId}_$sessionId",
                 systemInstruction = sysPrompt,
-                ephemeralSuffix = callDepthZeroCue,
+                ephemeralSuffix = combinedSuffix,
                 initialHistory = priorHistory,
+                isRoleplayMode = true,
                 maxOutputTokens = maxOutputTokens
             ) { update ->
                 val full = update.textSoFar

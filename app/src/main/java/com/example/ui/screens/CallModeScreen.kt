@@ -41,6 +41,7 @@ import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.MicOff
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Tune
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -120,10 +121,12 @@ fun CallModeScreen(
     val onBackdrop = if (ambient != null) Color.White else colorScheme.onSurface
     val onBackdropMuted = if (ambient != null) Color.White.copy(alpha = 0.72f) else colorScheme.onSurfaceVariant
 
+    val isPreparing = state.phase == CallPhase.PREPARING
     val energy = when (state.phase) {
         CallPhase.SPEAKING -> state.ttsSpeakingLevel
         CallPhase.LISTENING -> state.micLevel
         CallPhase.THINKING -> 0.42f
+        CallPhase.PREPARING -> 0.24f
         else -> 0.08f
     }
     val smoothEnergy by animateFloatAsState(
@@ -221,7 +224,7 @@ fun CallModeScreen(
                 }
 
                 Text(
-                    text = ChatAttachment.formatDuration(state.elapsedMs),
+                    text = if (isPreparing) "Loading" else ChatAttachment.formatDuration(state.elapsedMs),
                     style = MonoMetricSmall.copy(fontSize = 13.sp),
                     color = onBackdropMuted,
                     modifier = Modifier.testTag("call_timer_text")
@@ -280,6 +283,16 @@ fun CallModeScreen(
                         color = accentColor.copy(alpha = 0.30f + smoothEnergy * 0.32f),
                         radius = rMid,
                         style = Stroke(width = 2.dp.toPx())
+                    )
+                }
+                if (isPreparing) {
+                    CircularProgressIndicator(
+                        color = accentColor,
+                        trackColor = onBackdrop.copy(alpha = 0.14f),
+                        strokeWidth = 3.5.dp,
+                        modifier = Modifier
+                            .size(182.dp)
+                            .testTag("call_preparing_indicator")
                     )
                 }
 
@@ -359,19 +372,38 @@ fun CallModeScreen(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(6.dp)
             ) {
-                Icon(
-                    imageVector = Icons.Rounded.GraphicEq,
-                    contentDescription = null,
-                    tint = if (state.phase == CallPhase.ERROR) colorScheme.error else accentColor,
-                    modifier = Modifier.size(16.dp)
-                )
+                if (isPreparing) {
+                    CircularProgressIndicator(
+                        color = accentColor,
+                        strokeWidth = 2.dp,
+                        modifier = Modifier.size(14.dp)
+                    )
+                } else {
+                    Icon(
+                        imageVector = Icons.Rounded.GraphicEq,
+                        contentDescription = null,
+                        tint = if (state.phase == CallPhase.ERROR) colorScheme.error else accentColor,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
                 Text(
-                    text = state.errorMessage ?: state.phase.label,
+                    text = state.errorMessage
+                        ?: if (isPreparing) (state.preparingStatus ?: state.phase.label) else state.phase.label,
                     style = MaterialTheme.typography.bodyMedium,
                     color = if (state.phase == CallPhase.ERROR) colorScheme.error else onBackdropMuted,
                     textAlign = TextAlign.Center,
                     maxLines = 2,
-                    overflow = TextOverflow.Ellipsis
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.testTag("call_preparing_status")
+                )
+            }
+            if (isPreparing) {
+                Spacer(modifier = Modifier.height(6.dp))
+                Text(
+                    text = "Warming engine & memory before opening the mic",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = onBackdropMuted.copy(alpha = 0.72f),
+                    textAlign = TextAlign.Center
                 )
             }
             Spacer(modifier = Modifier.height(4.dp))
@@ -444,9 +476,10 @@ fun CallModeScreen(
                     icon = if (state.isMuted) Icons.Rounded.MicOff else Icons.Rounded.Mic,
                     label = if (state.isMuted) "Unmute" else "Mute",
                     contentDescription = if (state.isMuted) "Unmute microphone" else "Mute microphone",
-                    containerColor = if (state.isMuted) onBackdrop else onBackdrop.copy(alpha = 0.14f),
-                    contentColor = if (state.isMuted) Color.Black else onBackdrop,
-                    labelColor = onBackdropMuted,
+                    containerColor = if (state.isMuted) onBackdrop else onBackdrop.copy(alpha = if (isPreparing) 0.08f else 0.14f),
+                    contentColor = if (state.isMuted) Color.Black else onBackdrop.copy(alpha = if (isPreparing) 0.40f else 1f),
+                    labelColor = onBackdropMuted.copy(alpha = if (isPreparing) 0.45f else 1f),
+                    enabled = !isPreparing,
                     onClick = onToggleMute,
                     tag = "call_mute_button"
                 )
@@ -458,10 +491,11 @@ fun CallModeScreen(
                     containerColor = if (state.phase == CallPhase.SPEAKING || state.phase == CallPhase.THINKING) {
                         accentColor.copy(alpha = 0.28f)
                     } else {
-                        onBackdrop.copy(alpha = 0.10f)
+                        onBackdrop.copy(alpha = if (isPreparing) 0.06f else 0.10f)
                     },
-                    contentColor = onBackdrop,
-                    labelColor = onBackdropMuted,
+                    contentColor = onBackdrop.copy(alpha = if (isPreparing) 0.40f else 1f),
+                    labelColor = onBackdropMuted.copy(alpha = if (isPreparing) 0.45f else 1f),
+                    enabled = !isPreparing,
                     onClick = onInterrupt,
                     tag = "call_interrupt_button"
                 )
@@ -470,9 +504,10 @@ fun CallModeScreen(
                     icon = Icons.Rounded.Tune,
                     label = "Voice",
                     contentDescription = "Tune call voice",
-                    containerColor = onBackdrop.copy(alpha = 0.14f),
-                    contentColor = onBackdrop,
-                    labelColor = onBackdropMuted,
+                    containerColor = onBackdrop.copy(alpha = if (isPreparing) 0.08f else 0.14f),
+                    contentColor = onBackdrop.copy(alpha = if (isPreparing) 0.55f else 1f),
+                    labelColor = onBackdropMuted.copy(alpha = if (isPreparing) 0.55f else 1f),
+                    enabled = !isPreparing,
                     onClick = onOpenVoiceTuning,
                     tag = "call_voice_button"
                 )
@@ -500,6 +535,7 @@ private fun CallControlCircle(
     containerColor: Color,
     contentColor: Color,
     labelColor: Color,
+    enabled: Boolean = true,
     onClick: () -> Unit,
     tag: String
 ) {
@@ -509,6 +545,7 @@ private fun CallControlCircle(
     ) {
         Surface(
             onClick = onClick,
+            enabled = enabled,
             shape = CircleShape,
             color = containerColor,
             modifier = Modifier

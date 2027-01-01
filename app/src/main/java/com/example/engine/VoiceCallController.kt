@@ -53,6 +53,7 @@ sealed interface CallTarget {
 }
 
 enum class CallPhase(val label: String) {
+    PREPARING("Preparing…"),
     CONNECTING("Connecting…"),
     LISTENING("Listening"),
     THINKING("Thinking…"),
@@ -94,6 +95,7 @@ data class VoiceCallUiState(
     val previewingVoiceKey: String? = null,
     val ttsReady: Boolean = false,
     val onDeviceSttAvailable: Boolean = false,
+    val preparingStatus: String? = null,
     val errorMessage: String? = null
 )
 
@@ -125,6 +127,7 @@ class VoiceCallController(
     private var ttsInitStarted = false
     private var speechRecognizer: SpeechRecognizer? = null
     private var timerJob: Job? = null
+    private var prepareJob: Job? = null
     private var turnJob: Job? = null
     private var restartJob: Job? = null
     private var fillerJob: Job? = null
@@ -148,6 +151,7 @@ class VoiceCallController(
     private val pendingUtterances = AtomicInteger(0)
     private val utteranceSeq = AtomicInteger(0)
     private val activeTurnToken = AtomicInteger(0)
+    private val activeCallToken = AtomicInteger(0)
     private var cachedVoices: List<Voice> = emptyList()
     private var cachedCleanVoices: List<CleanSystemVoice> = emptyList()
     private var pendingPreview: Pair<CallVoiceSettings, String>? = null
@@ -291,6 +295,7 @@ class VoiceCallController(
         voiceSettings: CallVoiceSettings,
         bargeIn: Boolean,
         fillerCue: Boolean,
+        prepareBeforeListening: (suspend (onStatus: (String) -> Unit) -> Unit)? = null,
         onUserUtterance: suspend (
             userText: String,
             maxOutputTokens: Int,
@@ -299,6 +304,7 @@ class VoiceCallController(
         ) -> CallTurnResult
     ) {
         stopCallInternals(clearActive = false)
+        val callToken = activeCallToken.incrementAndGet()
         activeVoiceSettings = voiceSettings
         bargeInEnabled = bargeIn
         fillerEnabled = fillerCue
@@ -312,19 +318,21 @@ class VoiceCallController(
 
         val installedPack = currentInstalledNeuralPack()
         val useNeural = shouldUseNeural(target, voiceSettings, installedPack)
-        if (useNeural && installedPack != null) {
-            // Warm up Kokoro-82M in parallel with STT startup for minimal TTFA on turn 1
-            scope.launch(Dispatchers.IO) {
-                kokoroEngine.warmup(installedPack)
-            }
-        }
         val (engineLabel, isNeuralActive) = computeEngineLabel(target, voiceSettings, installedPack)
+
+        val initialPhase = if (prepareBeforeListening != null) CallPhase.PREPARING else CallPhase.CONNECTING
+        val initialStatus = if (prepareBeforeListening != null) {
+            if (target is CallTarget.Character) "Loading ${target.name}…" else "Loading model engine…"
+        } else {
+            null
+        }
 
         _state.update {
             it.copy(
                 isActive = true,
                 target = target,
-                phase = CallPhase.CONNECTING,
+                phase = initialPhase,
+                preparingStatus = initialStatus,
                 elapsedMs = 0L,
                 micLevel = 0.08f,
                 ttsSpeakingLevel = 0.08f,
@@ -341,11 +349,59 @@ class VoiceCallController(
                 errorMessage = null
             )
         }
-        startTimer()
-        scope.launch(Dispatchers.Main) {
-            delay(180L)
-            if (_state.value.isActive && !_state.value.isMuted) {
-                beginListening()
+
+        val neuralWarmupJob = if (useNeural && installedPack != null) {
+            scope.launch(Dispatchers.IO) {
+                kokoroEngine.warmup(installedPack)
+            }
+        } else {
+            null
+        }
+
+        if (prepareBeforeListening == null) {
+            startTimer()
+            prepareJob = scope.launch(Dispatchers.Main) {
+                delay(180L)
+                if (activeCallToken.get() == callToken && _state.value.isActive && !_state.value.isMuted) {
+                    beginListening()
+                }
+            }
+            return
+        }
+
+        prepareJob = scope.launch(Dispatchers.IO) {
+            try {
+                prepareBeforeListening { status ->
+                    if (activeCallToken.get() == callToken && _state.value.isActive) {
+                        _state.update { it.copy(preparingStatus = status) }
+                    }
+                }
+                if (neuralWarmupJob != null && neuralWarmupJob.isActive) {
+                    if (activeCallToken.get() == callToken && _state.value.isActive) {
+                        _state.update { it.copy(preparingStatus = "Warming voice synthesizer…") }
+                    }
+                    neuralWarmupJob.join()
+                }
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (_: Throwable) {
+                // Proceed to call even if pre-warm hit a transient error; Turn 1 will retry normally.
+            }
+            if (activeCallToken.get() != callToken || !_state.value.isActive) return@launch
+            callStartMs = System.currentTimeMillis()
+            _state.update {
+                it.copy(
+                    phase = CallPhase.CONNECTING,
+                    preparingStatus = null,
+                    elapsedMs = 0L
+                )
+            }
+            startTimer()
+            scope.launch(Dispatchers.Main) {
+                delay(100L)
+                if (activeCallToken.get() == callToken && _state.value.isActive && !_state.value.isMuted) {
+                    beginListening()
+                }
             }
         }
     }
@@ -471,6 +527,7 @@ class VoiceCallController(
     }
 
     fun toggleMute() {
+        if (_state.value.phase == CallPhase.PREPARING) return
         val nextMuted = !_state.value.isMuted
         _state.update {
             it.copy(
@@ -492,7 +549,7 @@ class VoiceCallController(
     }
 
     fun interruptAndListen() {
-        if (!_state.value.isActive) return
+        if (!_state.value.isActive || _state.value.phase == CallPhase.PREPARING) return
         activeTurnToken.incrementAndGet()
         turnJob?.cancel()
         turnJob = null
@@ -533,7 +590,10 @@ class VoiceCallController(
     }
 
     private fun stopCallInternals(clearActive: Boolean) {
+        activeCallToken.incrementAndGet()
         activeTurnToken.incrementAndGet()
+        prepareJob?.cancel()
+        prepareJob = null
         timerJob?.cancel()
         timerJob = null
         turnJob?.cancel()
@@ -557,6 +617,7 @@ class VoiceCallController(
                 it.copy(
                     isActive = false,
                     phase = CallPhase.CONNECTING,
+                    preparingStatus = null,
                     micLevel = 0.08f,
                     ttsSpeakingLevel = 0.08f,
                     userCaption = "",

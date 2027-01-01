@@ -495,6 +495,136 @@ class LiteRtLmRunner(private val context: Context) {
             }
         }
 
+    /**
+     * Pre-warms both the LLM Engine and the active call Conversation (system prompt + history)
+     * during Call Mode's Preparing screen so the user's first spoken turn hits a warm KV cache.
+     */
+    @OptIn(ExperimentalApi::class)
+    suspend fun preloadCallSession(
+        modelPath: String,
+        backendMode: BackendMode,
+        config: TuningConfig,
+        ownerKey: String,
+        systemInstruction: String,
+        initialHistory: List<Pair<String, String>>,
+        isRoleplayMode: Boolean,
+        samplerOverride: HybridOptimizer.EffectiveRoleplaySampler? = null,
+        onStatus: (String) -> Unit = {}
+    ): Long = withContext(Dispatchers.IO) {
+        engineMutex.withLock {
+            val startNs = System.nanoTime()
+            val samplerProfile = samplerOverride ?: HybridOptimizer.resolveChatSampler(
+                config = config,
+                isRoleplayMode = isRoleplayMode,
+                latestUserMessage = ""
+            )
+            val effTemp = samplerProfile.temperature
+            val effTopP = samplerProfile.topP.toFloat()
+            val effTopK = samplerProfile.topK
+            val effectiveConfig = config.copy(
+                enableThinking = false,
+                temperature = effTemp,
+                topP = effTopP,
+                topK = effTopK
+            )
+            val effectiveBackend = resolveChatEngineBackend(backendMode)
+            val resolvedConfig = HybridOptimizer.resolveConfigForBackend(effectiveBackend, effectiveConfig)
+            applyNativeEngineFlags(resolvedConfig, hasNeuroPilotNpuCached())
+
+            val key = buildSessionKey(modelPath, effectiveBackend, resolvedConfig)
+            val shouldPinCpu = effectiveBackend == BackendMode.CPU && resolvedConfig.pinBigCoresOnly
+            val specCfg = mapSpeculativeConfig(resolvedConfig)
+            val thinkingCfg = ThinkingConfig(enableThinking = false)
+            val samplerSig = "${effTopK}_${effTopP}_${effTemp}_${resolvedConfig.enableThinking}_" +
+                "${samplerProfile.repetitionPenalty}_${samplerProfile.noRepeatNgramSize}"
+
+            if (chatSessionKey != key || chatEngine == null) {
+                onStatus("Loading model engine into memory…")
+                closeChatSessionUnsafe()
+                val backend = resolveLiteRtBackend(effectiveBackend, resolvedConfig)
+                val engine = Engine(
+                    EngineConfig(
+                        modelPath = modelPath,
+                        backend = backend,
+                        cacheDir = cacheDirFor(effectiveBackend, resolvedConfig),
+                        maxNumTokens = resolvedConfig.maxContextTokens,
+                        activationDataType = mapActivationType(resolvedConfig.activationType),
+                        speculativeDecodingConfig = specCfg
+                    )
+                )
+                withWorkerPriority(resolvedConfig.boostWorkerPriority) {
+                    if (shouldPinCpu) {
+                        CpuAffinityHelper.applyMaskToSelf(resolvedConfig.cpuAffinityMask)
+                    } else {
+                        CpuAffinityHelper.restoreAllCores()
+                    }
+                    initializeEngineWithNpuGuard(engine, effectiveBackend, resolvedConfig, "preloadCallSession")
+                    if (shouldPinCpu) {
+                        CpuAffinityHelper.applyMaskToSelf(resolvedConfig.cpuAffinityMask)
+                    }
+                }
+                chatEngine = engine
+                chatSessionKey = key
+            }
+
+            val trimmedCtx = HybridOptimizer.trimHistoryForContextBudget(
+                systemPrompt = systemInstruction,
+                fullHistory = initialHistory,
+                newPrompt = "",
+                maxContextTokens = resolvedConfig.maxContextTokens,
+                smartTrimEnabled = resolvedConfig.smartContextTrim,
+                warmAnchorHistory = null,
+                keepFirstGreeting = resolvedConfig.contextShiftKeepGreeting,
+                discardPct = resolvedConfig.contextShiftDiscardPct
+            )
+            val effectiveHistory = trimmedCtx.history
+
+            val alreadyWarm = chatConversation != null &&
+                chatOwnerKey == ownerKey &&
+                chatSystemPrompt == systemInstruction &&
+                chatSamplerSignature == samplerSig &&
+                chatMaxOutSignature == null &&
+                chatTranscript == effectiveHistory
+
+            if (!alreadyWarm) {
+                onStatus("Warming character memory & context…")
+                closeConversationOnlyUnsafe()
+                val engine = chatEngine ?: return@withLock 0L
+                val initialMsgs = effectiveHistory.map { (role, text) ->
+                    if (role == "assistant") Message.model(text) else Message.user(text)
+                }
+                val conversation = engine.createConversation(
+                    ConversationConfig(
+                        systemInstruction = Contents.of(systemInstruction),
+                        initialMessages = initialMsgs,
+                        samplerConfig = SamplerConfig(
+                            topK = effTopK,
+                            topP = effTopP.toDouble(),
+                            temperature = effTemp.toDouble()
+                        ),
+                        speculativeDecodingConfig = specCfg,
+                        thinkingConfig = thinkingCfg
+                    )
+                )
+                chatConversation = conversation
+                chatOwnerKey = ownerKey
+                chatSystemPrompt = systemInstruction
+                chatSamplerSignature = samplerSig
+                chatMaxOutSignature = null
+                chatTranscript.addAll(effectiveHistory)
+                savePreTurnCheckpointUnsafe(
+                    source = conversation,
+                    ownerKey = ownerKey,
+                    systemInstruction = systemInstruction,
+                    samplerSig = samplerSig,
+                    transcript = effectiveHistory,
+                    enabled = resolvedConfig.enableKvCloneCheckpoint
+                )
+            }
+            ((System.nanoTime() - startNs) / 1_000_000L).coerceAtLeast(1L)
+        }
+    }
+
     private fun buildSessionKey(
         modelPath: String,
         effectiveBackend: BackendMode,

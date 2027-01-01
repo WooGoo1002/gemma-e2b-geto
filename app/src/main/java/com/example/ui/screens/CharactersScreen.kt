@@ -113,12 +113,12 @@ fun CharactersScreen(
         modifier = modifier.fillMaxSize(),
         floatingActionButton = {
             FloatingActionButton(
-                onClick = onCreateCharacter,
-                modifier = Modifier.testTag("create_character_fab")
+                onClick = onImportCharacter,
+                modifier = Modifier.testTag("import_character_fab")
             ) {
                 Icon(
-                    imageVector = Icons.Rounded.Add,
-                    contentDescription = stringResource(R.string.cd_create_card)
+                    imageVector = Icons.Rounded.FileUpload,
+                    contentDescription = stringResource(R.string.cd_import_card)
                 )
             }
         }
@@ -188,17 +188,6 @@ fun CharactersScreen(
                                     )
                                 }
                             }
-                            OutlinedButton(
-                                onClick = onImportCharacter,
-                                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
-                                modifier = Modifier
-                                    .height(48.dp)
-                                    .testTag("import_character_button")
-                            ) {
-                                Icon(Icons.Rounded.FileUpload, contentDescription = null, modifier = Modifier.size(18.dp))
-                                Spacer(modifier = Modifier.width(6.dp))
-                                Text("Import")
-                            }
                             Box {
                                 IconButton(
                                     onClick = { toolsMenuExpanded = true },
@@ -206,13 +195,23 @@ fun CharactersScreen(
                                 ) {
                                     Icon(
                                         imageVector = Icons.Rounded.MoreVert,
-                                        contentDescription = "Tools and engine lab"
+                                        contentDescription = "Character and engine tools"
                                     )
                                 }
                                 DropdownMenu(
                                     expanded = toolsMenuExpanded,
                                     onDismissRequest = { toolsMenuExpanded = false }
                                 ) {
+                                    DropdownMenuItem(
+                                        text = { Text("Create Card") },
+                                        leadingIcon = { Icon(Icons.Rounded.Add, contentDescription = null) },
+                                        onClick = {
+                                            toolsMenuExpanded = false
+                                            onCreateCharacter()
+                                        },
+                                        modifier = Modifier.testTag("menu_create_character")
+                                    )
+                                    HorizontalDivider()
                                     DropdownMenuItem(
                                         text = { Text("Engine Arena") },
                                         leadingIcon = { Icon(Icons.Rounded.Speed, contentDescription = null) },

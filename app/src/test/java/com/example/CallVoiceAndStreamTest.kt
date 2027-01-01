@@ -75,6 +75,13 @@ class CallVoiceAndStreamTest {
         val charSys = CallTurnBudget.buildCallSystemAppendix(true, shortChar, "Aria")
         assertTrue(charSys.contains("Aria"))
         assertTrue(charSys.contains("spoken"))
+        assertTrue(charSys.contains("NO *stage directions*"))
+
+        val staticShort = CallTurnBudget.buildCallSystemAppendix(true, shortChar, "Aria", includeTurnLengthHint = false)
+        val staticLong = CallTurnBudget.buildCallSystemAppendix(true, longChar, "Aria", includeTurnLengthHint = false)
+        assertEquals(staticShort, staticLong)
+        assertTrue(CallTurnBudget.buildCallTurnPaceHint(shortChar).contains("1-2"))
+        assertTrue(CallTurnBudget.buildCallTurnPaceHint(longChar).contains("3-5"))
     }
 
     @Test

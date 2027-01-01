@@ -291,4 +291,52 @@ class RoleplayBoostTest {
         assertTrue("Expected >= 7 kept turns (greeting + 6 recent), got ${shifted.history.size}", shifted.history.size >= 7)
         assertEquals(history.last(), shifted.history.last())
     }
+
+    @Test
+    fun callModeRoleplayBoostIsSpokenFirstAndExcludesActionNarration() {
+        val card = CharacterCardEntity(
+            id = "card-call-rp",
+            name = "Mina",
+            description = "{{char}} is a witty night-shift radio host."
+        )
+        val callPrompt = CharacterCardCodec.buildSystemPrompt(
+            card = card,
+            userName = "Sam",
+            rpBoostEnabled = true,
+            rpBoostStyle = RoleplayBoostStyle.DYNAMIC,
+            rpSceneGrounding = true,
+            rpAntiSlop = true,
+            rpInitiative = true,
+            rpNsfw = true,
+            rpDynamic = true,
+            isCallMode = true
+        )
+        assertTrue(callPrompt.contains("[Voice Call Roleplay Boost (Dynamic)]"))
+        assertTrue(callPrompt.contains("Pure spoken dialogue ONLY"))
+        assertTrue(callPrompt.contains("Do NOT use *italics*"))
+        assertFalse(callPrompt.contains("track exact spatial distance, posture, touch, held props"))
+        assertFalse(callPrompt.contains("Use clean *actions/thoughts in italics*"))
+        assertTrue(callPrompt.contains("Lead the call actively"))
+        assertTrue(callPrompt.contains("Adult Fiction Mode"))
+
+        val warmCallCue = CharacterCardCodec.buildDepthZeroCue(
+            charName = "Mina",
+            userName = "Sam",
+            rpBoostEnabled = true,
+            rpBoostStyle = RoleplayBoostStyle.DYNAMIC,
+            rpSceneGrounding = true,
+            rpAntiSlop = true,
+            rpInitiative = true,
+            rpNsfw = true,
+            rpDynamic = true,
+            latestUserMessage = "Let's just talk softly and unwind together.",
+            isCallMode = true
+        )!!
+        assertTrue(warmCallCue.startsWith("[Voice Direction:"))
+        assertTrue(warmCallCue.contains("Warm beat"))
+        assertTrue(warmCallCue.contains("Spoken dialogue ONLY"))
+        assertTrue(warmCallCue.contains("Lead the call warmly"))
+        assertFalse(warmCallCue.contains("anchor positions, touch, and props"))
+        assertFalse(warmCallCue.contains("clean *italics*"))
+    }
 }

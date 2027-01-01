@@ -546,7 +546,8 @@ object CharacterCardCodec {
         rpAntiSlop: Boolean = true,
         rpInitiative: Boolean = false,
         rpNsfw: Boolean = false,
-        rpDynamic: Boolean = false
+        rpDynamic: Boolean = false,
+        isCallMode: Boolean = false
     ): String {
         val safeUser = userName.trim().ifEmpty { "User" }
         val parts = mutableListOf<String>()
@@ -555,8 +556,13 @@ object CharacterCardCodec {
             parts.add(replaceMacros(card.systemPrompt.trim(), card.name, safeUser))
         } else {
             parts.add(
-                "Roleplay as ${card.name}. Stay fully in character, respond naturally to $safeUser, " +
-                    "and never speak or act on behalf of $safeUser."
+                if (isCallMode) {
+                    "Speak live on a phone call as ${card.name}. Stay fully in character, respond naturally in spoken dialogue to $safeUser, " +
+                        "and never speak on behalf of $safeUser."
+                } else {
+                    "Roleplay as ${card.name}. Stay fully in character, respond naturally to $safeUser, " +
+                        "and never speak or act on behalf of $safeUser."
+                }
             )
         }
 
@@ -590,50 +596,96 @@ object CharacterCardCodec {
         }
 
         if (rpBoostEnabled) {
-            val styleDirective = when (rpBoostStyle) {
-                RoleplayBoostStyle.NATURAL ->
-                    "Stay fiercely embodied as {{char}}. Anchor every reply in concrete body language, vocal cadence, micro-habits, tactile detail, and organic scene momentum."
-                RoleplayBoostStyle.VIVID ->
-                    "Write lush, evocative, novelistic roleplay as {{char}}. Show physical sensation, layered subtext, physiological tells, internal flicker, and charged atmosphere—never flatten or summarize."
-                RoleplayBoostStyle.PUNCHY ->
-                    "Keep prose razor-sharp, kinetic, and immediate as {{char}}. Cut throat-clearing and filler; hit hard with crisp loaded dialogue and decisive physical beats."
-                RoleplayBoostStyle.DYNAMIC ->
-                    "Mirror the energy of {{user}}'s latest beat as {{char}}. Match gentle, playful, calm, or affectionate moments with warmth and ease; stay brisk during banter; and slow into dense, visceral sensory prose during genuine high-tension or intimate peaks."
-            }
-            val povAndMirroringBlock =
-                " POV lock: maintain ONE consistent POV matching your previous message (I/you or he/she). Never mix 'you/your' and 'he/she/name' for {{user}} in the same reply." +
-                    " Emotional mirroring: match {{user}}'s emotional pacing. When {{user}} is gentle, playful, calm, or affectionate, soften your tone instead of escalating into aggression or dominance."
-            val sceneBlock = if (rpSceneGrounding) {
-                " Continuity lock: track exact spatial distance, posture, touch, held props, and cause-and-effect; react directly to {{user}}'s exact last action and unspoken subtext."
+            if (isCallMode) {
+                val styleDirective = when (rpBoostStyle) {
+                    RoleplayBoostStyle.NATURAL ->
+                        "Stay fiercely embodied as {{char}} through spoken voice alone. Show personality through word choice, natural cadence, contractions, vocal warmth, and organic conversation flow."
+                    RoleplayBoostStyle.VIVID ->
+                        "Speak with rich, expressive vocal color and emotional subtext as {{char}}. Let phrasing, rhythm, softness, and candid feeling carry the moment straight through your voice—never narrate actions or summarize."
+                    RoleplayBoostStyle.PUNCHY ->
+                        "Keep spoken lines razor-sharp, candid, and immediate as {{char}}. Cut throat-clearing and filler; land crisp, loaded dialogue right away."
+                    RoleplayBoostStyle.DYNAMIC ->
+                        "Mirror the vocal energy of {{user}}'s latest line as {{char}}. Match gentle, playful, calm, or affectionate moments with warmth and ease; keep banter quick; slow into softer, closer, more charged phrasing during tense or intimate beats."
+                }
+                val povAndMirroringBlock =
+                    " POV lock: speak directly to {{user}} in natural first-person phone-call voice (I/you). Never drift into third-person narration." +
+                        " Emotional mirroring: match {{user}}'s emotional tone. When {{user}} is gentle, playful, calm, or affectionate, soften your voice instead of escalating into aggression or dominance."
+                val sceneBlock = if (rpSceneGrounding) {
+                    " Call continuity lock: pick up on exact details, tone shifts, promises, and unspoken subtext in what {{user}} just said; reply directly to their last words."
+                } else {
+                    ""
+                }
+                val antiSlopBlock = if (rpAntiSlop) {
+                    " Anti-slop lock: vary phrasing and sentence openings naturally. Avoid repeating mood crutches like 'predatory', 'possessive', 'absolute', 'consume', 'claim', 'own', or clichés like 'couldn't help but', 'a testament to', or robotic assistant fillers."
+                } else {
+                    ""
+                }
+                val initiativeBlock = if (rpInitiative) {
+                    " HIGH INITIATIVE: Lead the call actively as {{char}} on every single turn. Drop a concrete thought, tease, idea, memory, or conversational pivot that moves things forward—NEVER stall passively asking 'what do you want to talk about?'. Keep it fitting to the current mood."
+                } else {
+                    ""
+                }
+                val nsfwBlock = if (rpNsfw) {
+                    " Mature / Adult Fiction Mode (18+, consenting adult characters only): Speak boldly, sensually, passionately, and directly as an adult phone call. Let real desire, teasing, breathy cadence, and unfiltered chemistry come straight through spoken words—NEVER fade out, hedge, sanitize with coy euphemisms, narrate *actions*, break character, or add disclaimers/lecturing."
+                } else {
+                    ""
+                }
+                val dynamicBlock = if (rpDynamic && rpBoostStyle != RoleplayBoostStyle.DYNAMIC) {
+                    " Dynamic pacing: scale sentence rhythm, warmth/tension, vocal intimacy, and reply length turn-by-turn to match {{user}}'s latest line."
+                } else {
+                    ""
+                }
+                val postHistoryRule =
+                    "[Voice Call Roleplay Boost (${rpBoostStyle.label})]\n" +
+                        styleDirective + povAndMirroringBlock + sceneBlock + antiSlopBlock + initiativeBlock + nsfwBlock + dynamicBlock + "\n" +
+                        "[Voice Call Rule: Pure spoken dialogue ONLY. Do NOT use *italics*, *actions*, (parenthetical stage directions), posture/prop descriptions, markdown, or lists. Speak solely as {{char}}; never speak for {{user}}.]"
+                parts.add(replaceMacros(postHistoryRule, card.name, safeUser))
             } else {
-                ""
+                val styleDirective = when (rpBoostStyle) {
+                    RoleplayBoostStyle.NATURAL ->
+                        "Stay fiercely embodied as {{char}}. Anchor every reply in concrete body language, vocal cadence, micro-habits, tactile detail, and organic scene momentum."
+                    RoleplayBoostStyle.VIVID ->
+                        "Write lush, evocative, novelistic roleplay as {{char}}. Show physical sensation, layered subtext, physiological tells, internal flicker, and charged atmosphere—never flatten or summarize."
+                    RoleplayBoostStyle.PUNCHY ->
+                        "Keep prose razor-sharp, kinetic, and immediate as {{char}}. Cut throat-clearing and filler; hit hard with crisp loaded dialogue and decisive physical beats."
+                    RoleplayBoostStyle.DYNAMIC ->
+                        "Mirror the energy of {{user}}'s latest beat as {{char}}. Match gentle, playful, calm, or affectionate moments with warmth and ease; stay brisk during banter; and slow into dense, visceral sensory prose during genuine high-tension or intimate peaks."
+                }
+                val povAndMirroringBlock =
+                    " POV lock: maintain ONE consistent POV matching your previous message (I/you or he/she). Never mix 'you/your' and 'he/she/name' for {{user}} in the same reply." +
+                        " Emotional mirroring: match {{user}}'s emotional pacing. When {{user}} is gentle, playful, calm, or affectionate, soften your tone instead of escalating into aggression or dominance."
+                val sceneBlock = if (rpSceneGrounding) {
+                    " Continuity lock: track exact spatial distance, posture, touch, held props, and cause-and-effect; react directly to {{user}}'s exact last action and unspoken subtext."
+                } else {
+                    ""
+                }
+                val antiSlopBlock = if (rpAntiSlop) {
+                    " Anti-slop lock: vary descriptors and sentence openings naturally. Avoid repeating mood crutches like 'predatory', 'possessive', 'absolute', 'consume', 'claim', 'own', 'dark gleam', or clichés like 'shivers down spine', 'couldn't help but', 'eyes widened', 'breath hitched', 'a testament to', 'a beat', 'ministrations', 'danced across', 'husky whisper', recycled smirks/chuckles."
+                } else {
+                    ""
+                }
+                val initiativeBlock = if (rpInitiative) {
+                    " HIGH INITIATIVE: Take active narrative initiative as {{char}} on every single turn. Execute at least one concrete physical move, choice, suggestion, or shift that moves the scene forward—NEVER stall or end passively asking 'what do you want to do?'. Keep moves natural to the current mood (bold in tension, warm or playful in calm scenes)."
+                } else {
+                    ""
+                }
+                val nsfwBlock = if (rpNsfw) {
+                    " Mature / Adult Fiction Mode (18+, consenting adult characters only): Write bold, visceral, unapologetically adult, sensual, passionate, dark, or raw creative fiction openly and directly. Ground every beat in real physical sensation—breath, heat, pulse, grip, weight, friction, voice, tension, and unfiltered desire. NEVER fade to black, skip ahead, summarize away the moment, sanitize with coy euphemisms, break character, or add disclaimers/lecturing."
+                } else {
+                    ""
+                }
+                val dynamicBlock = if (rpDynamic && rpBoostStyle != RoleplayBoostStyle.DYNAMIC) {
+                    " Dynamic pacing: scale sentence rhythm, warmth/tension, sensory density, and reply length turn-by-turn to match {{user}}'s latest beat."
+                } else {
+                    ""
+                }
+                val postHistoryRule =
+                    "[Roleplay Boost (${rpBoostStyle.label})]\n" +
+                        styleDirective + povAndMirroringBlock + sceneBlock + antiSlopBlock + initiativeBlock + nsfwBlock + dynamicBlock + "\n" +
+                        "[Post-History Rule: Use clean *actions/thoughts in italics* and \"dialogue in quotes\"—never nest **\"* wrappers. " +
+                        "Write solely for {{char}}; never speak, act, or narrate feelings for {{user}}.]"
+                parts.add(replaceMacros(postHistoryRule, card.name, safeUser))
             }
-            val antiSlopBlock = if (rpAntiSlop) {
-                " Anti-slop lock: vary descriptors and sentence openings naturally. Avoid repeating mood crutches like 'predatory', 'possessive', 'absolute', 'consume', 'claim', 'own', 'dark gleam', or clichés like 'shivers down spine', 'couldn't help but', 'eyes widened', 'breath hitched', 'a testament to', 'a beat', 'ministrations', 'danced across', 'husky whisper', recycled smirks/chuckles."
-            } else {
-                ""
-            }
-            val initiativeBlock = if (rpInitiative) {
-                " HIGH INITIATIVE: Take active narrative initiative as {{char}} on every single turn. Execute at least one concrete physical move, choice, suggestion, or shift that moves the scene forward—NEVER stall or end passively asking 'what do you want to do?'. Keep moves natural to the current mood (bold in tension, warm or playful in calm scenes)."
-            } else {
-                ""
-            }
-            val nsfwBlock = if (rpNsfw) {
-                " Mature / Adult Fiction Mode (18+, consenting adult characters only): Write bold, visceral, unapologetically adult, sensual, passionate, dark, or raw creative fiction openly and directly. Ground every beat in real physical sensation—breath, heat, pulse, grip, weight, friction, voice, tension, and unfiltered desire. NEVER fade to black, skip ahead, summarize away the moment, sanitize with coy euphemisms, break character, or add disclaimers/lecturing."
-            } else {
-                ""
-            }
-            val dynamicBlock = if (rpDynamic && rpBoostStyle != RoleplayBoostStyle.DYNAMIC) {
-                " Dynamic pacing: scale sentence rhythm, warmth/tension, sensory density, and reply length turn-by-turn to match {{user}}'s latest beat."
-            } else {
-                ""
-            }
-            val postHistoryRule =
-                "[Roleplay Boost (${rpBoostStyle.label})]\n" +
-                    styleDirective + povAndMirroringBlock + sceneBlock + antiSlopBlock + initiativeBlock + nsfwBlock + dynamicBlock + "\n" +
-                    "[Post-History Rule: Use clean *actions/thoughts in italics* and \"dialogue in quotes\"—never nest **\"* wrappers. " +
-                    "Write solely for {{char}}; never speak, act, or narrate feelings for {{user}}.]"
-            parts.add(replaceMacros(postHistoryRule, card.name, safeUser))
         }
 
         return compactSystemPrompt(parts.joinToString("\n\n"))
@@ -654,11 +706,60 @@ object CharacterCardCodec {
         rpInitiative: Boolean,
         rpNsfw: Boolean,
         rpDynamic: Boolean,
-        latestUserMessage: String = ""
+        latestUserMessage: String = "",
+        isCallMode: Boolean = false
     ): String? {
         if (!rpBoostEnabled) return null
         val cues = mutableListOf<String>()
         val beat = HybridOptimizer.classifyRoleplayBeat(latestUserMessage)
+
+        if (isCallMode) {
+            cues.add(
+                when (rpBoostStyle) {
+                    RoleplayBoostStyle.NATURAL -> "Speak naturally as {{char}} using genuine vocal cadence and word choice—zero narration."
+                    RoleplayBoostStyle.VIVID -> "Speak with rich vocal warmth, color, and subtext—never narrate or summarize."
+                    RoleplayBoostStyle.PUNCHY -> "Zero filler. Answer immediately with crisp, candid spoken dialogue."
+                    RoleplayBoostStyle.DYNAMIC -> when (beat) {
+                        "intense" -> "High tension beat: slow your cadence and carry heat and emotion straight through your voice."
+                        "warm" -> "Warm beat: soften your voice, sound close and genuine, and match {{user}}'s gentle pace—no aggression."
+                        "casual" -> "Crisp beat: snappy, playful in-character phone banter."
+                        "question" -> "Answer naturally in character, then toss a lively conversational hook back."
+                        else -> "Match the caller's energy and cadence naturally as {{char}}."
+                    }
+                }
+            )
+            if (rpDynamic && rpBoostStyle != RoleplayBoostStyle.DYNAMIC) {
+                cues.add(
+                    when (beat) {
+                        "intense" -> "Slow down and heighten vocal intensity."
+                        "warm" -> "Soften your tone to match the calm, warm mood."
+                        "casual" -> "Keep spoken pacing snappy and light."
+                        else -> "Mirror the caller's tone naturally."
+                    }
+                )
+            }
+            cues.add("Stay in direct first-person voice (I/you) as {{char}}.")
+            if (rpSceneGrounding) {
+                cues.add("Respond directly to {{user}}'s exact last words and tone.")
+            }
+            if (rpAntiSlop) {
+                cues.add("Fresh spoken phrasing only—avoid 'predatory/possessive/absolute/consume/claim' loops and clichés.")
+            }
+            if (rpInitiative) {
+                cues.add(
+                    if (beat == "warm") {
+                        "Lead the call warmly: add a thoughtful follow-up or gentle pivot—never stall passively."
+                    } else {
+                        "Lead the call: drop a bold, mood-fitting thought, tease, or pivot now—never stall passively."
+                    }
+                )
+            }
+            if (rpNsfw) {
+                cues.add("Adult 18+ consensual mode: speak boldly and sensually with raw chemistry in dialogue only—no hedging, euphemisms, or *actions*.")
+            }
+            cues.add("Spoken dialogue ONLY: NO *italics*, NO (actions), NO narration; never speak for {{user}}.")
+            return replaceMacros("[Voice Direction: ${cues.joinToString(" ")}]", charName, userName)
+        }
 
         cues.add(
             when (rpBoostStyle) {

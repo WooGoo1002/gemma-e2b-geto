@@ -4,6 +4,7 @@ import androidx.compose.ui.test.hasTestTag
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
@@ -60,10 +61,18 @@ class MainActivitySmokeTest {
         composeRule.onNodeWithTag("context_shift_apply_button").performClick()
         composeRule.waitForIdle()
 
-        // Character Shelf tab + editor dialog
+        // Character Shelf tab: Import is now the primary FAB with 2-option choice; Create Card is in the menu
         composeRule.onNodeWithTag("nav_characters").performClick()
         composeRule.waitForIdle()
-        composeRule.onNodeWithTag("create_character_fab").performClick()
+        composeRule.onNodeWithTag("import_character_fab").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("import_choice_single_file").assertExists()
+        composeRule.onNodeWithTag("import_choice_folder").assertExists()
+        composeRule.onNodeWithText("Cancel").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("characters_tools_menu").performClick()
+        composeRule.waitForIdle()
+        composeRule.onNodeWithTag("menu_create_character").performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithTag("card_editor_name").assertExists()
         composeRule.onNodeWithTag("card_editor_file_sending_switch").performScrollTo().assertExists()

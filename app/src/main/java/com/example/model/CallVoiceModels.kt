@@ -119,24 +119,30 @@ object CallTurnBudget {
     fun buildCallSystemAppendix(
         isCharacterMode: Boolean,
         maxTokens: Int,
-        characterName: String? = null
+        characterName: String? = null,
+        includeTurnLengthHint: Boolean = true
     ): String {
-        val sentenceTarget = when {
-            maxTokens <= 72 -> "1 short spoken sentence"
-            maxTokens <= 128 -> "1-2 natural spoken sentences"
-            maxTokens <= 224 -> "2-4 expressive spoken sentences"
-            else -> "3-5 flowing spoken sentences"
-        }
+        val lengthPhrase = if (includeTurnLengthHint) " (${sentenceTargetFor(maxTokens)})" else ""
         return if (isCharacterMode) {
             val who = characterName?.takeIf { it.isNotBlank() } ?: "your character"
             "[LIVE VOICE CALL MODE]\n" +
-                "You are speaking live on a phone call as $who. Reply in natural spoken dialogue only ($sentenceTarget). " +
-                "No markdown, no lists, no emojis, no URLs, and avoid *stage directions* unless brief. Jump straight into talking."
+                "You are speaking live on a phone call as $who. Reply in natural spoken dialogue only$lengthPhrase. " +
+                "No markdown, no lists, no emojis, no URLs, and NO *stage directions* or (actions). Jump straight into talking."
         } else {
             "[LIVE VOICE CALL MODE]\n" +
-                "You are on a live voice call. Respond naturally as spoken audio ($sentenceTarget). " +
+                "You are on a live voice call. Respond naturally as spoken audio$lengthPhrase. " +
                 "No markdown, no bullet lists, no code blocks, no emojis, and no URLs. Lead immediately with the direct answer."
         }
+    }
+
+    fun buildCallTurnPaceHint(maxTokens: Int): String =
+        "[Spoken length: ${sentenceTargetFor(maxTokens)}.]"
+
+    private fun sentenceTargetFor(maxTokens: Int): String = when {
+        maxTokens <= 72 -> "1 short spoken sentence"
+        maxTokens <= 128 -> "1-2 natural spoken sentences"
+        maxTokens <= 224 -> "2-4 expressive spoken sentences"
+        else -> "3-5 flowing spoken sentences"
     }
 
     private val DETAIL_KEYWORDS = listOf(
