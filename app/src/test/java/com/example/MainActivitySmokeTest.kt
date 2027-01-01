@@ -79,7 +79,7 @@ class MainActivitySmokeTest {
         composeRule.onNodeWithTag("save_character_button").assertExists()
 
         // Close editor via activity back press
-        composeRule.activityRule.scenario.onActivity { it.onBackPressedDispatcher.onBackPressed() }
+        composeRule.onNodeWithText("Cancel").performClick()
         composeRule.waitForIdle()
 
         // Transcribe navigation tab + toggle / PTT modes + listening model sheet
