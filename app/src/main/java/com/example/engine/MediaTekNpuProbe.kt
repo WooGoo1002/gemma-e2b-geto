@@ -434,10 +434,10 @@ object MediaTekNpuProbe {
                     else -> "Missing"
                 }
                 val exists = chosen != null && runCatching { chosen.exists() }.getOrDefault(false)
-                val readable = exists && runCatching { chosen!!.canRead() && chosen.length() > 0L }.getOrDefault(false)
-                val size = if (readable) runCatching { chosen!!.length() }.getOrDefault(0L) else 0L
+                val readable = chosen != null && exists && runCatching { chosen.canRead() && chosen.length() > 0L }.getOrDefault(false)
+                val size = if (chosen != null && readable) runCatching { chosen.length() }.getOrDefault(0L) else 0L
                 val seLinuxDenied = exists && !readable
-                val preserveTest = prev != null && prev.resolvedPath == chosen?.absolutePath
+                val prevStatus = if (prev != null && prev.resolvedPath == chosen?.absolutePath) prev else null
 
                 NpuSectionArtifactStatus(
                     role = role,
@@ -445,15 +445,15 @@ object MediaTekNpuProbe {
                     sourceLabel = if (seLinuxDenied) "$sourceLabel (SELinux Denied)" else sourceLabel,
                     sizeBytes = size,
                     readable = readable,
-                    isTesting = if (preserveTest) prev!!.isTesting else false,
-                    testPassed = if (preserveTest) prev!!.testPassed else null,
-                    compileMs = if (preserveTest) prev!!.compileMs else null,
-                    inferenceMs = if (preserveTest) prev!!.inferenceMs else null,
-                    fullyAccelerated = if (preserveTest) prev!!.fullyAccelerated else null,
-                    nonCpuFullyAccelerated = if (preserveTest) prev!!.nonCpuFullyAccelerated else null,
+                    isTesting = prevStatus?.isTesting ?: false,
+                    testPassed = prevStatus?.testPassed,
+                    compileMs = prevStatus?.compileMs,
+                    inferenceMs = prevStatus?.inferenceMs,
+                    fullyAccelerated = prevStatus?.fullyAccelerated,
+                    nonCpuFullyAccelerated = prevStatus?.nonCpuFullyAccelerated,
                     errorNote = when {
-                        seLinuxDenied -> "SELinux blocked reading ${chosen?.absolutePath}. Import via 'Import Section' into private storage."
-                        preserveTest -> prev!!.errorNote
+                        seLinuxDenied -> "SELinux blocked reading ${chosen.absolutePath}. Import via 'Import Section' into private storage."
+                        prevStatus != null -> prevStatus.errorNote
                         else -> null
                     }
                 )

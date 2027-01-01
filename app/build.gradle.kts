@@ -42,8 +42,9 @@ android {
 
   buildTypes {
     release {
-      isCrunchPngs = false
-      isMinifyEnabled = false
+      isCrunchPngs = true
+      isMinifyEnabled = true
+      isShrinkResources = true
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
       // Do not remove or modify this signingConfig assignment. It is necessary for Android apps in
       // AI Studio.
@@ -73,10 +74,12 @@ android {
       // Required so libLiteRtDispatch_MediaTek.so & libLiteRtCompilerPlugin_MediaTek.so
       // are extracted onto disk inside applicationInfo.nativeLibraryDir for LiteRT dlopen scan.
       useLegacyPackaging = true
+      // Keep arm64-v8a only (cuts ~27.5 MB of emulator/32-bit native libs with zero feature loss on 64-bit phones).
+      // To run on an x86_64 Android emulator, remove "lib/x86_64/**" below.
       excludes += setOf(
-        "lib/armeabi-v7a/libsherpa-onnx-jni.so",
-        "lib/x86/libsherpa-onnx-jni.so",
-        "lib/x86/libonnxruntime.so",
+        "lib/armeabi-v7a/**",
+        "lib/x86/**",
+        "lib/x86_64/**",
       )
     }
   }

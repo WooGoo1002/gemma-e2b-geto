@@ -2494,7 +2494,7 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
         rescanCharacterFolder(treeUri)
     }
 
-    fun rescanCharacterFolder(explicitUri: Uri? = null) {
+    fun rescanCharacterFolder(explicitUri: Uri? = null, forceRefresh: Boolean = false) {
         val uri = explicitUri ?: _characterFolderUri.value?.let { Uri.parse(it) } ?: return
         folderScanJob?.cancel()
         folderScanJob = viewModelScope.launch {
@@ -2507,6 +2507,7 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
                     treeUri = uri,
                     userName = _userPersonaName.value,
                     maxContextTokens = _tuningConfig.value.maxContextTokens,
+                    forceRefresh = forceRefresh,
                     onProgress = { checked, found ->
                         _folderScanProgress.value = checked to found
                     }

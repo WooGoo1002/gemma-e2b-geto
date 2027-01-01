@@ -689,6 +689,7 @@ class LocalApiServerManager(
         val prompt = when (promptValue) {
             is String -> promptValue
             is JSONArray -> if (promptValue.length() > 0) promptValue.optString(0, "") else ""
+            null -> ""
             else -> ""
         }
         if (prompt.isEmpty()) {
@@ -1112,6 +1113,7 @@ class LocalApiServerManager(
                         }
                     }
                 }
+                null -> ""
                 else -> ""
             }
             if (text.isNotEmpty() || role == "user") {

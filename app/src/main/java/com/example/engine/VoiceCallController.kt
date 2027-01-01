@@ -31,6 +31,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
 sealed interface CallTarget {
@@ -925,6 +926,12 @@ class VoiceCallController(
         val useNeural = shouldUseNeural(_state.value.target, activeVoiceSettings, pack)
         if (useNeural && pack != null) {
             val sid = VoiceCatalog.resolveNeuralSpeakerId(activeVoiceSettings, pack.variant)
+            val utteranceFinished = AtomicBoolean(false)
+            fun finishNeuralUtterance() {
+                if (utteranceFinished.compareAndSet(false, true) && activeTurnToken.get() == turnId) {
+                    handleUtteranceFinished("turn_${turnId}_neural")
+                }
+            }
             pendingUtterances.incrementAndGet()
             kokoroEngine.enqueue(
                 text = clean,
@@ -948,15 +955,14 @@ class VoiceCallController(
                     }
                 },
                 onDone = {
-                    if (activeTurnToken.get() == turnId) {
-                        handleUtteranceFinished("turn_${turnId}_neural")
-                    }
+                    finishNeuralUtterance()
                 },
                 onError = { err ->
                     if (activeTurnToken.get() == turnId && _state.value.isActive) {
                         // Graceful fallback notice if neural pack fails mid-call
                         _state.update { it.copy(errorMessage = err) }
                     }
+                    finishNeuralUtterance()
                 }
             )
             return

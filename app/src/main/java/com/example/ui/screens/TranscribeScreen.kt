@@ -40,6 +40,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.Send
+import androidx.compose.material.icons.automirrored.rounded.Undo
 import androidx.compose.material.icons.rounded.AutoFixHigh
 import androidx.compose.material.icons.rounded.ContentCopy
 import androidx.compose.material.icons.rounded.DeleteOutline
@@ -53,7 +54,6 @@ import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.Tune
-import androidx.compose.material.icons.rounded.Undo
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -659,7 +659,7 @@ fun TranscribeScreen(
                                             .testTag("transcribe_cleanup_button")
                                     ) {
                                         Icon(
-                                            imageVector = if (state.isCleanedUp) Icons.Rounded.Undo else Icons.Rounded.AutoFixHigh,
+                                            imageVector = if (state.isCleanedUp) Icons.AutoMirrored.Rounded.Undo else Icons.Rounded.AutoFixHigh,
                                             contentDescription = if (state.isCleanedUp) "Restore original transcript" else "Clean up filler words and punctuation",
                                             modifier = Modifier.size(16.dp)
                                         )

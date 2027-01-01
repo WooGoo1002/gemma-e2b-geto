@@ -1397,7 +1397,7 @@ private fun EdgeTuneRoot(
                 importFolderPicker.launch(null)
             },
             onRefresh = {
-                vm.rescanCharacterFolder()
+                vm.rescanCharacterFolder(forceRefresh = true)
             },
             onImportEntry = { entry ->
                 importingFolderUri = entry.documentUri

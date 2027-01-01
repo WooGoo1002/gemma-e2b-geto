@@ -862,7 +862,7 @@ fun ContextShiftDialog(
 
 /**
  * Community roleplay enhancer for small 2B-4B models (Gemma 4 E2B): layers scene intelligence,
- * anti-slop phrasing, native repetition-penalty + 4-gram loop blocking, and creative sampling on
+ * anti-slop phrasing, native repetition penalty, and creative sampling on
  * top of each card's existing system prompt without replacing it.
  */
 @OptIn(ExperimentalLayoutApi::class)
@@ -1116,9 +1116,9 @@ fun RoleplayBoostDialog(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Column(modifier = Modifier.weight(1f)) {
-                        Text("Anti-Slop & 4-Gram Blocker", style = MaterialTheme.typography.titleSmall)
+                        Text("Anti-Slop Repetition Control", style = MaterialTheme.typography.titleSmall)
                         Text(
-                            text = "Native repetition penalty (${style.repPenalty}) + 4-gram loop block + bans AI clichés",
+                            text = "Native repetition penalty (${style.repPenalty}) + bans AI clichés & mood crutches",
                             style = MaterialTheme.typography.bodySmall,
                             color = colorScheme.onSurfaceVariant
                         )

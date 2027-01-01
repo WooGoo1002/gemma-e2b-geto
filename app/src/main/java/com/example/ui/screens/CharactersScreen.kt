@@ -31,8 +31,8 @@ import androidx.compose.material.icons.rounded.Lan
 import androidx.compose.material.icons.rounded.MoreVert
 import androidx.compose.material.icons.rounded.Person
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material.icons.automirrored.rounded.ShowChart
 import androidx.compose.material.icons.rounded.Share
-import androidx.compose.material.icons.rounded.ShowChart
 import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Style
 import androidx.compose.material3.AlertDialog
@@ -222,7 +222,7 @@ fun CharactersScreen(
                                     )
                                     DropdownMenuItem(
                                         text = { Text("Roofline & Tuning") },
-                                        leadingIcon = { Icon(Icons.Rounded.ShowChart, contentDescription = null) },
+                                        leadingIcon = { Icon(Icons.AutoMirrored.Rounded.ShowChart, contentDescription = null) },
                                         onClick = {
                                             toolsMenuExpanded = false
                                             onOpenRoofline()

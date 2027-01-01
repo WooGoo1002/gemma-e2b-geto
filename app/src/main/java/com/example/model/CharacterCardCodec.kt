@@ -14,8 +14,11 @@ import com.example.data.local.CharacterCardEntity
 import com.example.engine.HybridOptimizer
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.BufferedInputStream
+import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.io.InputStream
 import java.nio.ByteBuffer
 import java.nio.charset.StandardCharsets
 import java.util.UUID
@@ -246,80 +249,121 @@ object CharacterCardCodec {
         return if (pretty) root.toString(2) else root.toString()
     }
 
+    private const val MAX_PNG_TEXT_CHUNK_BYTES = 4 * 1024 * 1024
+
     /**
      * Extracts Base64-encoded JSON from PNG `tEXt` (or uncompressed `iTXt`) chunk.
      * Prefers `ccv3` if present, otherwise `chara`.
      */
     fun extractCardJsonFromPng(pngBytes: ByteArray): String? {
         if (!isPng(pngBytes)) return null
-        var pos = PNG_SIGNATURE.size
+        return extractCardJsonFromPngStream(ByteArrayInputStream(pngBytes))
+    }
+
+    /**
+     * Streaming PNG metadata extractor: walks chunk headers and skips `IDAT` and all unrelated
+     * chunks without allocating the full PNG image payload in RAM.
+     * Prefers `ccv3` if present, otherwise `chara`.
+     */
+    fun extractCardJsonFromPngStream(input: InputStream): String? {
+        val stream = if (input is BufferedInputStream || input is ByteArrayInputStream) {
+            input
+        } else {
+            BufferedInputStream(input, 16 * 1024)
+        }
+        val sig = ByteArray(PNG_SIGNATURE.size)
+        if (!readExact(stream, sig) || !sig.contentEquals(PNG_SIGNATURE)) return null
+
+        val header = ByteArray(8)
         var charaB64: String? = null
         var ccv3B64: String? = null
 
-        while (pos + 8 <= pngBytes.size) {
-            val length = ByteBuffer.wrap(pngBytes, pos, 4).int
-            if (length < 0 || pos + 12 + length > pngBytes.size) break
-            val type = String(pngBytes, pos + 4, 4, StandardCharsets.US_ASCII)
-            val dataStart = pos + 8
-            val dataEnd = dataStart + length
+        while (readExact(stream, header)) {
+            val length = ByteBuffer.wrap(header, 0, 4).int
+            if (length < 0) break
+            val type = String(header, 4, 4, StandardCharsets.US_ASCII)
 
-            if (type == "tEXt") {
-                var nul = -1
-                for (i in dataStart until dataEnd) {
-                    if (pngBytes[i] == 0.toByte()) {
-                        nul = i
-                        break
-                    }
-                }
-                if (nul > dataStart) {
-                    val key = String(pngBytes, dataStart, nul - dataStart, StandardCharsets.ISO_8859_1)
-                    val value = String(pngBytes, nul + 1, dataEnd - (nul + 1), StandardCharsets.ISO_8859_1)
+            if (type == "IEND") {
+                break
+            } else if ((type == "tEXt" || type == "iTXt") && length <= MAX_PNG_TEXT_CHUNK_BYTES) {
+                val data = ByteArray(length)
+                if (!readExact(stream, data)) break
+                val parsed = parsePngTextChunk(type, data)
+                if (parsed != null) {
+                    val (key, value) = parsed
                     if (key.equals("ccv3", ignoreCase = true)) {
                         ccv3B64 = value
                     } else if (key.equals("chara", ignoreCase = true)) {
                         charaB64 = value
                     }
                 }
-            } else if (type == "iTXt") {
-                var nul = -1
-                for (i in dataStart until dataEnd) {
-                    if (pngBytes[i] == 0.toByte()) {
-                        nul = i
-                        break
-                    }
-                }
-                if (nul > dataStart && nul + 2 < dataEnd) {
-                    val key = String(pngBytes, dataStart, nul - dataStart, StandardCharsets.ISO_8859_1)
-                    val compressionFlag = pngBytes[nul + 1].toInt()
-                    if (compressionFlag == 0) {
-                        var cursor = nul + 3 // skip compressionFlag + compressionMethod
-                        // skip languageTag null-terminated
-                        while (cursor < dataEnd && pngBytes[cursor] != 0.toByte()) cursor++
-                        cursor++
-                        // skip translatedKeyword null-terminated
-                        while (cursor < dataEnd && pngBytes[cursor] != 0.toByte()) cursor++
-                        cursor++
-                        if (cursor < dataEnd) {
-                            val value = String(pngBytes, cursor, dataEnd - cursor, StandardCharsets.UTF_8)
-                            if (key.equals("ccv3", ignoreCase = true)) {
-                                ccv3B64 = value
-                            } else if (key.equals("chara", ignoreCase = true)) {
-                                charaB64 = value
-                            }
-                        }
-                    }
-                }
-            } else if (type == "IEND") {
-                break
+                if (!skipExact(stream, 4L)) break // skip CRC
+                if (ccv3B64 != null) break // ccv3 takes precedence over chara
+            } else {
+                // Skip chunk payload (e.g., multi-MB IDAT pixels) + 4-byte CRC directly
+                if (!skipExact(stream, length.toLong() + 4L)) break
             }
-
-            pos = dataEnd + 4 // skip CRC
         }
 
         val chosen = ccv3B64 ?: charaB64 ?: return null
         val cleaned = chosen.replace("\\s+".toRegex(), "")
-        val decoded = Base64.decode(cleaned, Base64.DEFAULT)
+        val decoded = runCatching { Base64.decode(cleaned, Base64.DEFAULT) }.getOrNull() ?: return null
         return String(decoded, StandardCharsets.UTF_8)
+    }
+
+    private fun parsePngTextChunk(type: String, data: ByteArray): Pair<String, String>? {
+        var nul = -1
+        for (i in data.indices) {
+            if (data[i] == 0.toByte()) {
+                nul = i
+                break
+            }
+        }
+        if (nul <= 0) return null
+        val key = String(data, 0, nul, StandardCharsets.ISO_8859_1)
+        if (!key.equals("ccv3", ignoreCase = true) && !key.equals("chara", ignoreCase = true)) {
+            return null
+        }
+        return if (type == "tEXt") {
+            key to String(data, nul + 1, data.size - (nul + 1), StandardCharsets.ISO_8859_1)
+        } else {
+            // Uncompressed iTXt: keyword\0 + compressionFlag(1) + compressionMethod(1) + lang\0 + translated\0 + text
+            if (nul + 2 >= data.size) return null
+            val compressionFlag = data[nul + 1].toInt()
+            if (compressionFlag != 0) return null
+            var cursor = nul + 3
+            while (cursor < data.size && data[cursor] != 0.toByte()) cursor++
+            cursor++
+            while (cursor < data.size && data[cursor] != 0.toByte()) cursor++
+            cursor++
+            if (cursor >= data.size) return null
+            key to String(data, cursor, data.size - cursor, StandardCharsets.UTF_8)
+        }
+    }
+
+    private fun readExact(stream: InputStream, buffer: ByteArray): Boolean {
+        var offset = 0
+        while (offset < buffer.size) {
+            val read = stream.read(buffer, offset, buffer.size - offset)
+            if (read <= 0) return false
+            offset += read
+        }
+        return true
+    }
+
+    private fun skipExact(stream: InputStream, bytesToSkip: Long): Boolean {
+        var remaining = bytesToSkip
+        while (remaining > 0L) {
+            val skipped = stream.skip(remaining)
+            if (skipped > 0L) {
+                remaining -= skipped
+            } else {
+                // Some streams return 0 from skip() even before EOF; fall back to consuming a byte.
+                if (stream.read() == -1) return false
+                remaining -= 1L
+            }
+        }
+        return true
     }
 
     /**
