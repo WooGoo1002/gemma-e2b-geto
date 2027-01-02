@@ -474,3 +474,35 @@ data class LocalServerState(
     val lastPrefillTps: Double? = null,
     val logs: List<ServerLogEntry> = emptyList()
 )
+
+data class SearchSmartSettings(
+    val tokenBudget: Int = DEFAULT_TOKEN_BUDGET,
+    val smartCondenseEnabled: Boolean = false,
+    val deepPageFetchEnabled: Boolean = false,
+    val readerFallbackEnabled: Boolean = false
+) {
+    val safeTokenBudget: Int
+        get() = tokenBudget.coerceIn(MIN_TOKEN_BUDGET, MAX_TOKEN_BUDGET)
+
+    /**
+     * When model-condensing is active, MicroWebSearch retrieves an expanded raw pool so the
+     * condenser can distill denser facts from more sources into [safeTokenBudget].
+     */
+    val effectiveRawPoolBudget: Int
+        get() = if (smartCondenseEnabled) {
+            val scaled = (safeTokenBudget * 1.45f).toInt()
+            val maxPool = maxOf(safeTokenBudget, 3600)
+            val minPool = minOf(safeTokenBudget + 180, maxPool)
+            scaled.coerceIn(minPool, maxPool)
+        } else {
+            safeTokenBudget
+        }
+
+    companion object {
+        const val DEFAULT_TOKEN_BUDGET = 760
+        const val MIN_TOKEN_BUDGET = 360
+        const val MAX_TOKEN_BUDGET = 3000
+        val BUDGET_PRESETS = listOf(480, 760, 1400, 2200, 3000)
+    }
+}
+

@@ -470,6 +470,17 @@ object CharacterCardCodec {
         }.getOrNull()
     }
 
+    fun copyAvatarFile(context: Context, sourcePath: String?, newCardId: String): String? {
+        if (sourcePath.isNullOrBlank()) return null
+        return runCatching {
+            val src = File(sourcePath)
+            if (!src.isFile || !src.exists()) return@runCatching null
+            val dest = File(avatarDir(context), "$newCardId.png")
+            src.copyTo(dest, overwrite = true)
+            dest.absolutePath
+        }.getOrNull()
+    }
+
     fun deleteAvatar(path: String?) {
         if (path.isNullOrBlank()) return
         runCatching { File(path).delete() }

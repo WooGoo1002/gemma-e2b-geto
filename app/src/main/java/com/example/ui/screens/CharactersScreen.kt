@@ -23,6 +23,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Compress
 import androidx.compose.material.icons.rounded.Delete
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.FileUpload
@@ -83,6 +84,7 @@ fun CharactersScreen(
     onOpenCharacterChat: (CharacterCardEntity) -> Unit,
     onCreateCharacter: () -> Unit,
     onEditCharacter: (CharacterCardEntity) -> Unit,
+    onShortenCard: (CharacterCardEntity) -> Unit = {},
     onImportCharacter: () -> Unit,
     onExportJson: (CharacterCardEntity) -> Unit,
     onExportPng: (CharacterCardEntity) -> Unit,
@@ -352,6 +354,7 @@ fun CharactersScreen(
                             isGenerating = card.id == generatingCharacterId,
                             onClick = { onOpenCharacterChat(card) },
                             onEdit = { onEditCharacter(card) },
+                            onShortenCopy = { onShortenCard(card) },
                             onExportJson = { onExportJson(card) },
                             onExportPng = { onExportPng(card) },
                             onDelete = { cardToDelete = card }
@@ -436,6 +439,7 @@ private fun CharacterShelfCard(
     isGenerating: Boolean,
     onClick: () -> Unit,
     onEdit: () -> Unit,
+    onShortenCopy: () -> Unit,
     onExportJson: () -> Unit,
     onExportPng: () -> Unit,
     onDelete: () -> Unit
@@ -474,15 +478,31 @@ private fun CharacterShelfCard(
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        text = card.name,
-                        style = MaterialTheme.typography.titleMedium,
-                        fontWeight = FontWeight.SemiBold,
-                        color = colorScheme.onSurface,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f)
-                    )
+                    Row(
+                        modifier = Modifier
+                            .weight(1f)
+                            .padding(end = 8.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(
+                            text = card.name,
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                            color = colorScheme.onSurface,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        if (card.isShortened) {
+                            StatusPill(
+                                text = "Shorten",
+                                containerColor = colorScheme.primaryContainer,
+                                contentColor = colorScheme.onPrimaryContainer,
+                                modifier = Modifier.testTag("character_shorten_tag_${card.id}")
+                            )
+                        }
+                    }
                     StatusPill(
                         text = "T ${String.format(Locale.US, "%.2f", effectiveTemp)}",
                         containerColor = if (card.temperatureOverride != null) {
@@ -509,7 +529,12 @@ private fun CharacterShelfCard(
                     )
                 }
 
-                if (isGenerating || card.tagsList.isNotEmpty()) {
+                val visibleTags = remember(card.tagsCsv) {
+                    card.tagsList.filterNot {
+                        it.equals("shorten", ignoreCase = true) || it.equals("shortened", ignoreCase = true)
+                    }
+                }
+                if (isGenerating || visibleTags.isNotEmpty()) {
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp),
@@ -539,7 +564,7 @@ private fun CharacterShelfCard(
                                 }
                             }
                         }
-                        card.tagsList.take(3).forEach { tag ->
+                        visibleTags.take(3).forEach { tag ->
                             StatusPill(
                                 text = tag,
                                 containerColor = colorScheme.surfaceContainer,
@@ -572,6 +597,15 @@ private fun CharacterShelfCard(
                             menuExpanded = false
                             onEdit()
                         }
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Shorten Copy") },
+                        leadingIcon = { Icon(Icons.Rounded.Compress, contentDescription = null) },
+                        onClick = {
+                            menuExpanded = false
+                            onShortenCopy()
+                        },
+                        modifier = Modifier.testTag("character_menu_shorten_${card.id}")
                     )
                     DropdownMenuItem(
                         text = { Text("Export JSON (V2)") },

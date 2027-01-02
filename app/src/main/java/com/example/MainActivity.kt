@@ -84,9 +84,12 @@ import com.example.model.CallVoiceSettings
 import com.example.model.CharacterCardCodec
 import com.example.model.ChatExportFormat
 import com.example.model.ChatHistoryExporter
+import com.example.model.ModelImportState
 import com.example.ui.components.CharacterFolderBrowserDialog
 import com.example.ui.components.ExportConversationDialog
 import com.example.ui.components.ImportCharacterChoiceDialog
+import com.example.ui.components.SearchSmartSettingsDialog
+import com.example.ui.components.ShortenCardDialog
 import com.example.ui.components.VoiceTuningSheet
 import com.example.util.CharacterFolderScanner
 import com.example.ui.screens.AiChatHistoryScreen
@@ -249,6 +252,8 @@ private fun EdgeTuneRoot(
     val appColorTheme by vm.appColorTheme.collectAsStateWithLifecycle()
     val webSearchEnabled by vm.webSearchEnabled.collectAsStateWithLifecycle()
     val frontierModeEnabled by vm.frontierModeEnabled.collectAsStateWithLifecycle()
+    val searchSmartSettings by vm.searchSmartSettings.collectAsStateWithLifecycle()
+    val shortenCardState by vm.shortenCardState.collectAsStateWithLifecycle()
     val activeAiSessionId by vm.activeAiSessionId.collectAsStateWithLifecycle()
     val aiChatSessions by vm.aiChatSessions.collectAsStateWithLifecycle()
     val activeAiSession by vm.activeAiSession.collectAsStateWithLifecycle()
@@ -281,6 +286,8 @@ private fun EdgeTuneRoot(
     var pendingTempCall by remember { mutableStateOf(false) }
     var voiceTuningCard by remember { mutableStateOf<CharacterCardEntity?>(null) }
     var showTempVoiceTuning by remember { mutableStateOf(false) }
+    var shortenTargetCard by remember { mutableStateOf<CharacterCardEntity?>(null) }
+    var showSearchSmartDialog by remember { mutableStateOf(false) }
 
     val callMicPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -840,6 +847,18 @@ private fun EdgeTuneRoot(
                                             vm.applyRoleplayBoostSettings(rpSettings)
                                             showTopToast(context.getString(R.string.rp_boost_saved_snackbar))
                                         },
+                                        searchSmartSettings = searchSmartSettings,
+                                        hasLoadedModel = modelState is ModelImportState.Ready,
+                                        onSaveSearchSmartSettings = { updated ->
+                                            vm.setSearchSmartSettings(updated)
+                                            showTopToast(
+                                                if (updated.smartCondenseEnabled) {
+                                                    "Search set to ${updated.safeTokenBudget} tok • Condense ON"
+                                                } else {
+                                                    "Search set to ${updated.safeTokenBudget} tok"
+                                                }
+                                            )
+                                        },
                                         liveMonitorConfig = liveMonitorConfig,
                                         onUpdateLiveMonitorConfig = vm::updateLiveMonitorConfig,
                                         isServerRunning = serverState.isRunning,
@@ -907,6 +926,7 @@ private fun EdgeTuneRoot(
                                             sessionCount = aiChatSessions.size,
                                             webSearchEnabled = webSearchEnabled,
                                             frontierModeEnabled = frontierModeEnabled,
+                                            searchSmartSettings = searchSmartSettings,
                                             draft = chatDraft,
                                             selectedBackend = chatBackend,
                                             liveTokenStats = chatLiveStats,
@@ -923,6 +943,9 @@ private fun EdgeTuneRoot(
                                             onToggleFrontierMode = { enabled ->
                                                 vm.setFrontierModeEnabled(enabled)
                                                 showTopToast(if (enabled) "Smart Mode ON" else "Smart Mode OFF")
+                                            },
+                                            onOpenSearchSmartSettings = {
+                                                showSearchSmartDialog = true
                                             },
                                             onSend = vm::sendChatMessage,
                                             onStop = vm::stopChat,
@@ -1195,6 +1218,10 @@ private fun EdgeTuneRoot(
                                                 editingCard = card
                                                 showCardEditor = true
                                             },
+                                            onShortenCard = { card ->
+                                                vm.resetShortenCardState()
+                                                shortenTargetCard = card
+                                            },
                                             onImportCharacter = {
                                                 showImportChoiceDialog = true
                                             },
@@ -1319,6 +1346,8 @@ private fun EdgeTuneRoot(
             globalTemperature = tuningConfig.temperature,
             globalTopP = tuningConfig.topP,
             globalTopK = tuningConfig.topK,
+            userPersonaName = userPersonaName,
+            maxContextTokens = tuningConfig.maxContextTokens,
             onDismiss = {
                 showCardEditor = false
                 editingCard = null
@@ -1348,6 +1377,58 @@ private fun EdgeTuneRoot(
                     editingCard = null
                 }
             }
+        )
+    }
+
+    shortenTargetCard?.let { cardToShorten ->
+        ShortenCardDialog(
+            card = cardToShorten,
+            userName = userPersonaName,
+            maxContextTokens = tuningConfig.maxContextTokens,
+            hasLoadedModel = modelState is ModelImportState.Ready,
+            isRunning = shortenCardState.isRunning,
+            progressLabel = shortenCardState.progressLabel,
+            progressFraction = shortenCardState.progressFraction,
+            errorMessage = shortenCardState.errorMessage,
+            preview = shortenCardState.preview,
+            onStartShorten = { level, includeGreeting ->
+                vm.startShortenCard(cardToShorten, level, includeGreeting)
+            },
+            onCancelRunning = vm::cancelShortenCard,
+            onSaveCopy = { preview, openInEditor ->
+                vm.saveShortenedCardCopy(preview) { saved ->
+                    shortenTargetCard = null
+                    showTopToast("Saved ${saved.name} (~${preview.beforeTokens}→~${preview.afterTokens} tok)")
+                    if (openInEditor) {
+                        editingCard = saved
+                        showCardEditor = true
+                    }
+                }
+            },
+            onDismiss = {
+                vm.resetShortenCardState()
+                shortenTargetCard = null
+            }
+        )
+    }
+
+    if (showSearchSmartDialog) {
+        SearchSmartSettingsDialog(
+            initialSettings = searchSmartSettings,
+            maxContextTokens = tuningConfig.maxContextTokens,
+            hasLoadedModel = modelState is ModelImportState.Ready,
+            onSave = { updated ->
+                vm.setSearchSmartSettings(updated)
+                showSearchSmartDialog = false
+                showTopToast(
+                    if (updated.smartCondenseEnabled) {
+                        "Search set to ${updated.safeTokenBudget} tok • Condense ON"
+                    } else {
+                        "Search set to ${updated.safeTokenBudget} tok"
+                    }
+                )
+            },
+            onDismiss = { showSearchSmartDialog = false }
         )
     }
 

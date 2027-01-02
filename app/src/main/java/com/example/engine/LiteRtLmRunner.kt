@@ -916,6 +916,89 @@ class LiteRtLmRunner(private val context: Context) {
         }
     }
 
+    /**
+     * Reusable one-shot local condensing pass sharing the warm LiteRT-LM engine (no chat history pollution).
+     * Used by both **Shorten Card** and **Smart Web Evidence Condensing**.
+     */
+    @OptIn(ExperimentalApi::class)
+    suspend fun condenseTextWithModel(
+        modelPath: String,
+        backendMode: BackendMode,
+        config: TuningConfig,
+        systemInstruction: String,
+        userContent: String,
+        maxOutputTokens: Int,
+        temperature: Float = 0.1f
+    ): String = withContext(Dispatchers.IO) {
+        val cleanInput = userContent.trim()
+        if (cleanInput.isEmpty()) return@withContext ""
+        engineMutex.withLock {
+            val effectiveBackend = resolveChatEngineBackend(backendMode)
+            val resolvedConfig = HybridOptimizer.resolveConfigForBackend(effectiveBackend, config.copy(enableThinking = false))
+            applyNativeEngineFlags(resolvedConfig, hasNeuroPilotNpuCached())
+
+            val prev = chatSessionKey
+            val keepVision = prev != null && prev.modelPath == modelPath && prev.hasVision
+            val keepAudio = prev != null && prev.modelPath == modelPath && prev.hasAudio
+            val key = buildSessionKey(modelPath, effectiveBackend, resolvedConfig, keepVision, keepAudio)
+            if (chatSessionKey != key || chatEngine == null) {
+                closeChatSessionUnsafe()
+                val backend = resolveLiteRtBackend(effectiveBackend, resolvedConfig)
+                val engine = Engine(
+                    EngineConfig(
+                        modelPath = modelPath,
+                        backend = backend,
+                        visionBackend = resolveVisionBackend(effectiveBackend, resolvedConfig, keepVision),
+                        audioBackend = resolveAudioBackend(effectiveBackend, resolvedConfig, keepAudio),
+                        cacheDir = cacheDirFor(effectiveBackend, resolvedConfig),
+                        maxNumTokens = resolvedConfig.maxContextTokens,
+                        activationDataType = mapActivationType(resolvedConfig.activationType),
+                        speculativeDecodingConfig = mapSpeculativeConfig(resolvedConfig)
+                    )
+                )
+                initializeEngineWithNpuGuard(
+                    engine = engine,
+                    effectiveBackend = effectiveBackend,
+                    config = resolvedConfig,
+                    contextTag = "condenseText",
+                    usesMultimodalNpu = (keepVision || keepAudio) && resolvedConfig.offloadVisionAudioToNpu
+                )
+                chatEngine = engine
+                chatSessionKey = key
+            }
+
+            val engine = chatEngine ?: return@withContext ""
+            val safeCap = maxOutputTokens.coerceIn(64, (resolvedConfig.maxContextTokens / 2).coerceIn(128, 2048))
+            val conv = engine.createConversation(
+                ConversationConfig(
+                    systemInstruction = Contents.of(systemInstruction),
+                    samplerConfig = SamplerConfig(
+                        topK = 12,
+                        topP = 0.88,
+                        temperature = temperature.coerceIn(0f, 0.7f).toDouble()
+                    ),
+                    thinkingConfig = ThinkingConfig(enableThinking = false)
+                )
+            )
+            val sb = StringBuilder()
+            try {
+                withWorkerPriority(resolvedConfig.boostWorkerPriority) {
+                    conv.sendMessageStream(
+                        cleanInput,
+                        maxOutputToken = safeCap,
+                        thinkingConfig = ThinkingConfig(enableThinking = false)
+                    ).collect { chunk ->
+                        currentCoroutineContext().ensureActive()
+                        sb.append(chunk.toString())
+                    }
+                }
+            } finally {
+                runCatching { conv.close() }
+            }
+            splitThoughtAndAnswer(sb.toString(), "").answer.trim()
+        }
+    }
+
     private fun closeChatSessionUnsafe() {
         clearCheckpointUnsafe()
         runCatching { chatConversation?.close() }

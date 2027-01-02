@@ -97,6 +97,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.engine.MicroWebSearch
+import com.example.model.SearchSmartSettings
 import com.example.model.AlternativeSwipeCodec
 import com.example.model.BackendMode
 import com.example.model.ChatMessage
@@ -144,6 +145,7 @@ fun ChatScreen(
     sessionCount: Int = 0,
     webSearchEnabled: Boolean = false,
     frontierModeEnabled: Boolean = true,
+    searchSmartSettings: SearchSmartSettings = SearchSmartSettings(),
     draft: String,
     selectedBackend: BackendMode,
     liveTokenStats: LiveTokenStats = LiveTokenStats(),
@@ -155,6 +157,7 @@ fun ChatScreen(
     onBackendChange: (BackendMode) -> Unit,
     onToggleWebSearch: (Boolean) -> Unit = {},
     onToggleFrontierMode: (Boolean) -> Unit = {},
+    onOpenSearchSmartSettings: () -> Unit = {},
     onSend: (String?) -> Unit,
     onStop: () -> Unit,
     onNewChat: () -> Unit,
@@ -400,6 +403,23 @@ fun ChatScreen(
                                         showContextShiftDialog = true
                                     },
                                     modifier = Modifier.testTag("chat_menu_context_shift")
+                                )
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            if (searchSmartSettings.smartCondenseEnabled) {
+                                                "Search & Smart (${searchSmartSettings.safeTokenBudget}t • Condense)"
+                                            } else {
+                                                "Search & Smart (${searchSmartSettings.safeTokenBudget}t)"
+                                            }
+                                        )
+                                    },
+                                    leadingIcon = { Icon(Icons.Rounded.Public, contentDescription = null) },
+                                    onClick = {
+                                        toolsMenuExpanded = false
+                                        onOpenSearchSmartSettings()
+                                    },
+                                    modifier = Modifier.testTag("chat_menu_search_smart")
                                 )
                                 DropdownMenuItem(
                                     text = { Text("Call Voice (Standard TTS)") },

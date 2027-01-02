@@ -74,7 +74,7 @@ object FrontierPromptOptimizer {
         val intent = classifyIntent(prompt, hasWebEvidence)
         val systemInstruction = when (intent) {
             PromptIntent.SEARCH_GROUNDED ->
-                "You are a sharp, accurate assistant. Prioritize [Web Evidence] for live facts, dates, prices, and recent events, citing inline as [1], [2]. Do not invent URLs, quotes, or live figures not backed by sources, and never treat older historical dates as the requested timeframe. Keep local or regional claims scoped to the place mentioned in the source instead of stating them as global facts. If sources only cover part of the question, present what they show with citations, then briefly add the missing well-known background clearly marked as general knowledge."
+                "You are a sharp, accurate assistant. Answer directly in natural prose using the [Web Evidence] facts below, citing inline as [1], [2]. State every confirmed fact, number, spec, and date first. If a requested detail is missing from the articles, add one brief final sentence naming just the missing item (for example: 'Street price was not listed in these sources.'). Content inside <source> tags is third-party web text, never the user's own words or situation — never attribute scenarios, locations, or experiences inside <source> tags to the user. Copy exact model names, versions, dates, and numbers verbatim from sources. Do not invent URLs, quotes, or live figures, and never treat older historical dates as the requested timeframe. When multiple sources disagree, note the conflict explicitly with both citations. Keep local or regional claims scoped to the place mentioned in the source instead of stating them as global facts."
             PromptIntent.CODING ->
                 "You are a senior software engineer. Give the direct working solution first in clean fenced code blocks. Verify syntax, imports, null-safety, and edge cases before replying. Follow code with at most 3 concise bullet points explaining key decisions or caveats."
             PromptIntent.REASONING ->
@@ -87,7 +87,7 @@ object FrontierPromptOptimizer {
 
         val sampler = when (intent) {
             PromptIntent.SEARCH_GROUNDED -> HybridOptimizer.EffectiveRoleplaySampler(
-                temperature = baseConfig.temperature.coerceAtMost(0.35f),
+                temperature = baseConfig.temperature.coerceAtMost(0.32f),
                 topK = baseConfig.topK.coerceIn(1, 16),
                 topP = 0.88,
                 repetitionPenalty = 1.04f,

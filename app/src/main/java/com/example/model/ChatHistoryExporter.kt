@@ -76,7 +76,8 @@ object ChatHistoryExporter {
         session: AiChatSessionEntity?,
         messages: List<AiChatMessageEntity>,
         format: ChatExportFormat,
-        exportedAtMs: Long = System.currentTimeMillis()
+        exportedAtMs: Long = System.currentTimeMillis(),
+        deepFetchDiagnostics: Map<Long, List<String>> = emptyMap()
     ): String {
         val validMessages = messages.filter { !it.isError }
         return when (format) {
@@ -88,7 +89,8 @@ object ChatHistoryExporter {
             ChatExportFormat.PLAIN_TEXT -> encodeAiChatPlainText(
                 session = session,
                 messages = validMessages,
-                exportedAtMs = exportedAtMs
+                exportedAtMs = exportedAtMs,
+                deepFetchDiagnostics = deepFetchDiagnostics
             )
         }
     }
@@ -266,7 +268,8 @@ object ChatHistoryExporter {
     private fun encodeAiChatPlainText(
         session: AiChatSessionEntity?,
         messages: List<AiChatMessageEntity>,
-        exportedAtMs: Long
+        exportedAtMs: Long,
+        deepFetchDiagnostics: Map<Long, List<String>> = emptyMap()
     ): String {
         val sb = StringBuilder()
         sb.appendLine(session?.title?.ifBlank { "New Chat" } ?: "New Chat")
@@ -294,6 +297,13 @@ object ChatHistoryExporter {
                 sb.appendLine("Sources:")
                 for (src in sources) {
                     sb.appendLine("  [${src.index}] ${src.title} - ${src.url}")
+                }
+            }
+            val diag = deepFetchDiagnostics[msg.id].orEmpty()
+            if (diag.isNotEmpty()) {
+                sb.appendLine("DeepFetch Diagnostics:")
+                for (line in diag) {
+                    sb.appendLine("  $line")
                 }
             }
         }

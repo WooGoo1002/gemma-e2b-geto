@@ -51,6 +51,9 @@ data class CharacterCardEntity(
     val tagsList: List<String>
         get() = tagsCsv.split(",").map { it.trim() }.filter { it.isNotEmpty() }
 
+    val isShortened: Boolean
+        get() = tagsList.any { it.equals("shorten", ignoreCase = true) || it.equals("shortened", ignoreCase = true) }
+
     val hasCustomRpBoost: Boolean
         get() = rpBoostEnabledOverride != null ||
             rpBoostStyleOverride != null ||

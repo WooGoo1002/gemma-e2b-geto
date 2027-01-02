@@ -52,6 +52,8 @@ import com.example.model.BackendMode
 import com.example.model.RoleplayBoostStyle
 import com.example.model.TuningConfig
 import com.example.ui.theme.MonoMetricSmall
+import com.example.util.CharacterFolderScanner
+import com.example.util.TokenBudgetStatus
 import java.util.Locale
 
 /**
@@ -289,10 +291,18 @@ fun UserPersonaDialog(
 @Composable
 fun CharacterBioDialog(
     character: CharacterCardEntity,
+    userPersonaName: String = "User",
+    maxContextTokens: Int = 4096,
     onDismiss: () -> Unit,
     onEditCard: () -> Unit
 ) {
     val colorScheme = MaterialTheme.colorScheme
+    val (defTok, greetTok) = remember(character, userPersonaName) {
+        CharacterFolderScanner.estimateCardTokens(character, userPersonaName)
+    }
+    val totalTok = defTok + greetTok
+    val pctOfCtx = CharacterFolderScanner.computePercentOfContext(totalTok, maxContextTokens)
+    val budgetStatus = CharacterFolderScanner.classifyTokenBudget(defTok, greetTok, maxContextTokens)
     AlertDialog(
         onDismissRequest = onDismiss,
         title = {
@@ -306,8 +316,20 @@ fun CharacterBioDialog(
                     size = 44.dp,
                     isCircle = true
                 )
-                Column {
-                    Text(character.name, style = MaterialTheme.typography.titleLarge)
+                Column(modifier = Modifier.weight(1f)) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Text(character.name, style = MaterialTheme.typography.titleLarge)
+                        if (character.isShortened) {
+                            StatusPill(
+                                text = "Shorten",
+                                containerColor = colorScheme.primaryContainer,
+                                contentColor = colorScheme.onPrimaryContainer
+                            )
+                        }
+                    }
                     if (character.creator.isNotBlank()) {
                         Text(
                             text = "by ${character.creator} • v${character.characterVersion}",
@@ -326,12 +348,52 @@ fun CharacterBioDialog(
                     .verticalScroll(rememberScrollState()),
                 verticalArrangement = Arrangement.spacedBy(10.dp)
             ) {
-                if (character.tagsList.isNotEmpty()) {
+                Surface(
+                    shape = MaterialTheme.shapes.small,
+                    color = colorScheme.surfaceContainerHighest,
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 10.dp, vertical = 8.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Text(
+                            text = "~$totalTok tok (def ~$defTok • greet ~$greetTok)",
+                            style = MonoMetricSmall,
+                            color = colorScheme.onSurfaceVariant,
+                            modifier = Modifier.weight(1f)
+                        )
+                        val pillBg = when (budgetStatus) {
+                            TokenBudgetStatus.OK -> colorScheme.primaryContainer
+                            TokenBudgetStatus.NEAR_CAP -> colorScheme.tertiaryContainer
+                            TokenBudgetStatus.OVER_CAP -> colorScheme.errorContainer
+                        }
+                        val pillFg = when (budgetStatus) {
+                            TokenBudgetStatus.OK -> colorScheme.onPrimaryContainer
+                            TokenBudgetStatus.NEAR_CAP -> colorScheme.onTertiaryContainer
+                            TokenBudgetStatus.OVER_CAP -> colorScheme.onErrorContainer
+                        }
+                        StatusPill(
+                            text = "$pctOfCtx% of $maxContextTokens",
+                            containerColor = pillBg,
+                            contentColor = pillFg
+                        )
+                    }
+                }
+                val otherTags = remember(character.tagsCsv) {
+                    character.tagsList.filterNot {
+                        it.equals("shorten", ignoreCase = true) || it.equals("shortened", ignoreCase = true)
+                    }
+                }
+                if (otherTags.isNotEmpty()) {
                     FlowRow(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
-                        character.tagsList.forEach { tag ->
+                        otherTags.forEach { tag ->
                             StatusPill(
                                 text = tag,
                                 containerColor = colorScheme.secondaryContainer,

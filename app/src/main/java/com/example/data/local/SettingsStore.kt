@@ -10,6 +10,7 @@ import com.example.model.LiveMonitorConfig
 import com.example.model.LocalServerConfig
 import com.example.model.NpuDispatchSource
 import com.example.model.RoleplayBoostStyle
+import com.example.model.SearchSmartSettings
 import com.example.model.ServerBindMode
 import com.example.model.SpeculativeMode
 import com.example.model.TranscribeEngineMode
@@ -250,6 +251,23 @@ class SettingsStore(context: Context) {
         prefs.edit().putBoolean(KEY_FRONTIER_MODE_ENABLED, enabled).apply()
     }
 
+    fun loadSearchSmartSettings(): SearchSmartSettings = SearchSmartSettings(
+        tokenBudget = prefs.getInt(KEY_SEARCH_TOKEN_BUDGET, SearchSmartSettings.DEFAULT_TOKEN_BUDGET)
+            .coerceIn(SearchSmartSettings.MIN_TOKEN_BUDGET, SearchSmartSettings.MAX_TOKEN_BUDGET),
+        smartCondenseEnabled = prefs.getBoolean(KEY_SEARCH_SMART_CONDENSE, false),
+        deepPageFetchEnabled = prefs.getBoolean(KEY_SEARCH_DEEP_FETCH, false),
+        readerFallbackEnabled = prefs.getBoolean(KEY_SEARCH_READER_FALLBACK, false)
+    )
+
+    fun saveSearchSmartSettings(settings: SearchSmartSettings) {
+        prefs.edit()
+            .putInt(KEY_SEARCH_TOKEN_BUDGET, settings.safeTokenBudget)
+            .putBoolean(KEY_SEARCH_SMART_CONDENSE, settings.smartCondenseEnabled)
+            .putBoolean(KEY_SEARCH_DEEP_FETCH, settings.deepPageFetchEnabled)
+            .putBoolean(KEY_SEARCH_READER_FALLBACK, settings.readerFallbackEnabled)
+            .apply()
+    }
+
     fun loadActiveAiChatSessionId(): String? =
         prefs.getString(KEY_ACTIVE_AI_CHAT_SESSION_ID, null)?.takeIf { it.isNotBlank() }
 
@@ -463,6 +481,10 @@ class SettingsStore(context: Context) {
         private const val KEY_APP_COLOR_THEME = "app_color_theme"
         private const val KEY_WEB_SEARCH_ENABLED = "ai_chat_web_search_enabled"
         private const val KEY_FRONTIER_MODE_ENABLED = "ai_chat_frontier_mode_enabled"
+        private const val KEY_SEARCH_TOKEN_BUDGET = "ai_chat_search_token_budget"
+        private const val KEY_SEARCH_SMART_CONDENSE = "ai_chat_search_smart_condense"
+        private const val KEY_SEARCH_DEEP_FETCH = "ai_chat_search_deep_fetch"
+        private const val KEY_SEARCH_READER_FALLBACK = "ai_chat_search_reader_fallback"
         private const val KEY_ACTIVE_AI_CHAT_SESSION_ID = "ai_chat_active_session_id"
         private const val KEY_IMAGE_MAX_EDGE_PX = "multimodal_image_max_edge_px"
         private const val KEY_TRANSCRIBE_ENGINE_MODE = "transcribe_engine_mode"

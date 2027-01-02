@@ -36,6 +36,7 @@ import androidx.compose.material.icons.rounded.FormatSize
 import androidx.compose.material.icons.rounded.Hub
 import androidx.compose.material.icons.rounded.Memory
 import androidx.compose.material.icons.rounded.Palette
+import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material.icons.rounded.Thermostat
@@ -80,9 +81,11 @@ import com.example.model.HardwareSnapshot
 import com.example.model.LiveMonitorConfig
 import com.example.model.RoleplayBoostSettings
 import com.example.model.RoleplayBoostStyle
+import com.example.model.SearchSmartSettings
 import com.example.model.TuningConfig
 import com.example.ui.components.LiveMonitorToggleChips
 import com.example.ui.components.RoleplayBoostDialog
+import com.example.ui.components.SearchSmartSettingsDialog
 import com.example.ui.components.StatusPill
 import com.example.ui.components.backendAccent
 import com.example.ui.components.backendContainer
@@ -116,6 +119,9 @@ fun TelemetryScreen(
     onChatFontSizeChange: (Int) -> Unit = {},
     tuningConfig: TuningConfig = TuningConfig(),
     onSaveGlobalRoleplayBoost: (RoleplayBoostSettings) -> Unit = {},
+    searchSmartSettings: SearchSmartSettings = SearchSmartSettings(),
+    hasLoadedModel: Boolean = false,
+    onSaveSearchSmartSettings: (SearchSmartSettings) -> Unit = {},
     liveMonitorConfig: LiveMonitorConfig = LiveMonitorConfig(),
     onUpdateLiveMonitorConfig: ((LiveMonitorConfig) -> LiveMonitorConfig) -> Unit = {},
     isServerRunning: Boolean = false,
@@ -140,6 +146,7 @@ fun TelemetryScreen(
     var confirmClearAll by remember { mutableStateOf(false) }
     var confirmDeleteModels by remember { mutableStateOf(false) }
     var showGlobalRpBoostDialog by remember { mutableStateOf(false) }
+    var showSearchSmartDialog by remember { mutableStateOf(false) }
 
     val filteredRuns = remember(runs, activeFilter) {
         when (activeFilter) {
@@ -650,6 +657,78 @@ fun TelemetryScreen(
             }
         }
 
+        // Search & Smart Token Budget / Model-Condensing Entry
+        item {
+            Surface(
+                shape = MaterialTheme.shapes.large,
+                color = if (searchSmartSettings.smartCondenseEnabled) {
+                    colorScheme.primaryContainer.copy(alpha = 0.55f)
+                } else {
+                    colorScheme.surfaceContainerHigh
+                },
+                tonalElevation = 1.dp,
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .minimumInteractiveComponentSize()
+                    .clickable { showSearchSmartDialog = true }
+                    .testTag("settings_search_smart_card")
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 16.dp, vertical = 14.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Row(
+                        modifier = Modifier.weight(1f),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(12.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.Public,
+                            contentDescription = null,
+                            tint = if (searchSmartSettings.smartCondenseEnabled) colorScheme.primary else colorScheme.onSurfaceVariant
+                        )
+                        Column {
+                            Text(
+                                text = "Search & Smart",
+                                style = MaterialTheme.typography.titleMedium,
+                                color = colorScheme.onSurface
+                            )
+                            Text(
+                                text = buildString {
+                                    append("${searchSmartSettings.safeTokenBudget} tok")
+                                    if (searchSmartSettings.smartCondenseEnabled) append(" • Condense ON")
+                                    if (searchSmartSettings.deepPageFetchEnabled) append(" • Deep fetch")
+                                    if (searchSmartSettings.readerFallbackEnabled) append(" • Reader")
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        StatusPill(
+                            text = if (searchSmartSettings.smartCondenseEnabled) "SMART" else "${searchSmartSettings.safeTokenBudget}t",
+                            containerColor = if (searchSmartSettings.smartCondenseEnabled) colorScheme.primary else colorScheme.surfaceContainerHighest,
+                            contentColor = if (searchSmartSettings.smartCondenseEnabled) colorScheme.onPrimary else colorScheme.onSurfaceVariant
+                        )
+                        Icon(
+                            imageVector = Icons.Rounded.ChevronRight,
+                            contentDescription = "Configure Search and Smart settings",
+                            tint = colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+        }
+
         // Live Monitor Display customization card
         item {
             Surface(
@@ -999,6 +1078,19 @@ fun TelemetryScreen(
             isCustomForCard = false,
             onDismiss = { showGlobalRpBoostDialog = false },
             onSave = onSaveGlobalRoleplayBoost
+        )
+    }
+
+    if (showSearchSmartDialog) {
+        SearchSmartSettingsDialog(
+            initialSettings = searchSmartSettings,
+            maxContextTokens = tuningConfig.maxContextTokens,
+            hasLoadedModel = hasLoadedModel,
+            onSave = { updated ->
+                onSaveSearchSmartSettings(updated)
+                showSearchSmartDialog = false
+            },
+            onDismiss = { showSearchSmartDialog = false }
         )
     }
 

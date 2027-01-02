@@ -48,8 +48,13 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import androidx.compose.ui.window.DialogProperties
 import com.example.data.local.CharacterCardEntity
+import com.example.model.AlternativeSwipeCodec
 import com.example.ui.components.CharacterAvatar
+import com.example.ui.components.StatusPill
 import com.example.ui.theme.MonoMetricMedium
+import com.example.ui.theme.MonoMetricSmall
+import com.example.util.CharacterFolderScanner
+import com.example.util.TokenBudgetStatus
 import java.util.Locale
 import kotlin.math.roundToInt
 
@@ -60,6 +65,8 @@ fun CharacterCardEditorDialog(
     globalTemperature: Float,
     globalTopP: Float,
     globalTopK: Int,
+    userPersonaName: String = "User",
+    maxContextTokens: Int = 4096,
     onDismiss: () -> Unit,
     onSave: (
         existingId: String?,
@@ -116,6 +123,35 @@ fun CharacterCardEditorDialog(
     var enableFileSending by remember(initialCard) {
         mutableStateOf(initialCard?.enableFileSending ?: false)
     }
+
+    val tokenBreakdown = remember(
+        name, description, personality, scenario, firstMes, mesExample, systemPrompt, postHistory, userPersonaName
+    ) {
+        val draft = CharacterCardEntity(
+            id = initialCard?.id ?: "draft",
+            name = name.ifBlank { "Character" },
+            description = description,
+            personality = personality,
+            scenario = scenario,
+            firstMes = firstMes,
+            mesExample = mesExample,
+            systemPrompt = systemPrompt,
+            postHistoryInstructions = postHistory
+        )
+        CharacterFolderScanner.estimateCardTokens(draft, userPersonaName)
+    }
+    val defTokens = tokenBreakdown.first
+    val greetingTokens = tokenBreakdown.second
+    val totalTokens = defTokens + greetingTokens
+    val pctOfCtx = CharacterFolderScanner.computePercentOfContext(totalTokens, maxContextTokens)
+    val budgetStatus = CharacterFolderScanner.classifyTokenBudget(defTokens, greetingTokens, maxContextTokens)
+    val descTokens = remember(description) { AlternativeSwipeCodec.estimateTokens(description) }
+    val persTokens = remember(personality) { AlternativeSwipeCodec.estimateTokens(personality) }
+    val scenTokens = remember(scenario) { AlternativeSwipeCodec.estimateTokens(scenario) }
+    val greetFieldTokens = remember(firstMes) { AlternativeSwipeCodec.estimateTokens(firstMes) }
+    val exTokens = remember(mesExample) { AlternativeSwipeCodec.estimateTokens(mesExample) }
+    val sysTokens = remember(systemPrompt) { AlternativeSwipeCodec.estimateTokens(systemPrompt) }
+    val postTokens = remember(postHistory) { AlternativeSwipeCodec.estimateTokens(postHistory) }
 
     // Zero-permission Android Photo Picker
     val photoPicker = rememberLauncherForActivityResult(
@@ -250,6 +286,52 @@ fun CharacterCardEditorDialog(
                     }
                 }
 
+                // Live Token Count Summary
+                Surface(
+                    shape = MaterialTheme.shapes.large,
+                    color = colorScheme.surfaceContainerHigh,
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .testTag("card_editor_token_summary")
+                ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 14.dp, vertical = 10.dp),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+                            Text(
+                                text = "Estimated Token Count",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = colorScheme.onSurface
+                            )
+                            Text(
+                                text = "~$totalTokens total tok (def ~$defTokens • greeting ~$greetingTokens)",
+                                style = MonoMetricSmall,
+                                color = colorScheme.onSurfaceVariant
+                            )
+                        }
+                        val pillBg = when (budgetStatus) {
+                            TokenBudgetStatus.OK -> colorScheme.primaryContainer
+                            TokenBudgetStatus.NEAR_CAP -> colorScheme.tertiaryContainer
+                            TokenBudgetStatus.OVER_CAP -> colorScheme.errorContainer
+                        }
+                        val pillFg = when (budgetStatus) {
+                            TokenBudgetStatus.OK -> colorScheme.onPrimaryContainer
+                            TokenBudgetStatus.NEAR_CAP -> colorScheme.onTertiaryContainer
+                            TokenBudgetStatus.OVER_CAP -> colorScheme.onErrorContainer
+                        }
+                        StatusPill(
+                            text = "$pctOfCtx% of $maxContextTokens",
+                            containerColor = pillBg,
+                            contentColor = pillFg,
+                            modifier = Modifier.testTag("card_editor_token_pct_pill")
+                        )
+                    }
+                }
+
                 OutlinedTextField(
                     value = name,
                     onValueChange = { name = it },
@@ -265,6 +347,7 @@ fun CharacterCardEditorDialog(
                     onValueChange = { description = it },
                     label = { Text("Description / Bio") },
                     placeholder = { Text("Appearance, background, voice. Supports {{char}} and {{user}}.") },
+                    supportingText = { Text("~$descTokens tok", style = MonoMetricSmall) },
                     minLines = 3,
                     maxLines = 8,
                     modifier = Modifier
@@ -277,6 +360,7 @@ fun CharacterCardEditorDialog(
                     onValueChange = { personality = it },
                     label = { Text("Personality") },
                     placeholder = { Text("Traits, quirks, speaking style…") },
+                    supportingText = { Text("~$persTokens tok", style = MonoMetricSmall) },
                     minLines = 2,
                     maxLines = 5,
                     modifier = Modifier.fillMaxWidth()
@@ -287,6 +371,7 @@ fun CharacterCardEditorDialog(
                     onValueChange = { scenario = it },
                     label = { Text("Scenario") },
                     placeholder = { Text("Setting, context, current situation…") },
+                    supportingText = { Text("~$scenTokens tok", style = MonoMetricSmall) },
                     minLines = 2,
                     maxLines = 5,
                     modifier = Modifier.fillMaxWidth()
@@ -297,6 +382,7 @@ fun CharacterCardEditorDialog(
                     onValueChange = { firstMes = it },
                     label = { Text("First Message (Greeting)") },
                     placeholder = { Text("*Waves warmly.* Hey {{user}}, ready to explore?") },
+                    supportingText = { Text("~$greetFieldTokens tok", style = MonoMetricSmall) },
                     minLines = 3,
                     maxLines = 8,
                     modifier = Modifier
@@ -381,6 +467,7 @@ fun CharacterCardEditorDialog(
                     value = mesExample,
                     onValueChange = { mesExample = it },
                     label = { Text("Example Dialogue (mes_example)") },
+                    supportingText = { Text("~$exTokens tok", style = MonoMetricSmall) },
                     minLines = 2,
                     maxLines = 6,
                     modifier = Modifier.fillMaxWidth()
@@ -391,6 +478,7 @@ fun CharacterCardEditorDialog(
                     onValueChange = { systemPrompt = it },
                     label = { Text("Custom System Prompt (optional)") },
                     placeholder = { Text("Leave blank to use default roleplay prompt") },
+                    supportingText = { Text("~$sysTokens tok", style = MonoMetricSmall) },
                     minLines = 2,
                     maxLines = 6,
                     modifier = Modifier.fillMaxWidth()
@@ -400,6 +488,7 @@ fun CharacterCardEditorDialog(
                     value = postHistory,
                     onValueChange = { postHistory = it },
                     label = { Text("Post-History Instructions (optional)") },
+                    supportingText = { Text("~$postTokens tok", style = MonoMetricSmall) },
                     minLines = 2,
                     maxLines = 4,
                     modifier = Modifier.fillMaxWidth()

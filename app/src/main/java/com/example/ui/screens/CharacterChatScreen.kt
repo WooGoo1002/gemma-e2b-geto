@@ -117,6 +117,7 @@ import com.example.ui.components.GenerationSettingsDialog
 import com.example.ui.components.LiveMonitorSettingsDialog
 import com.example.ui.components.RoleplayBoostDialog
 import com.example.ui.components.RoleplayFormattedText
+import com.example.ui.components.StatusPill
 import com.example.ui.components.SwipeAlternativeArrows
 import com.example.ui.components.TemperatureDialog
 import com.example.ui.components.ThinkingDisclosureCard
@@ -342,13 +343,26 @@ fun CharacterChatScreen(
                         )
                         Spacer(modifier = Modifier.width(10.dp))
                         Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = character.name,
-                                style = MaterialTheme.typography.titleMedium,
-                                color = colorScheme.onSurface,
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = character.name,
+                                    style = MaterialTheme.typography.titleMedium,
+                                    color = colorScheme.onSurface,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false)
+                                )
+                                if (character.isShortened) {
+                                    StatusPill(
+                                        text = "Shorten",
+                                        containerColor = colorScheme.primaryContainer,
+                                        contentColor = colorScheme.onPrimaryContainer
+                                    )
+                                }
+                            }
                             val warmSuffix = when {
                                 isEnginePreloading -> " • Warming…"
                                 isEngineWarm -> " • Warm"
@@ -824,6 +838,8 @@ fun CharacterChatScreen(
     if (showBioDialog) {
         CharacterBioDialog(
             character = character,
+            userPersonaName = userPersonaName,
+            maxContextTokens = tuningConfig.maxContextTokens,
             onDismiss = { showBioDialog = false },
             onEditCard = onEditCard
         )

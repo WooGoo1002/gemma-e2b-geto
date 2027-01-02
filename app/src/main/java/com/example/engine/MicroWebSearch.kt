@@ -34,9 +34,12 @@ import kotlin.math.ln
 object MicroWebSearch {
 
     const val DEFAULT_TOKEN_BUDGET = 760
-    private const val CONNECT_TIMEOUT_MS = 6000
-    private const val READ_TIMEOUT_MS = 7500
+    private const val CONNECT_TIMEOUT_MS = 4500
+    private const val READ_TIMEOUT_MS = 5500
+    private const val PAGE_CONNECT_TIMEOUT_MS = 2800
+    private const val PAGE_READ_TIMEOUT_MS = 3200
     private const val MAX_FETCH_BYTES = 256 * 1024
+    private const val MAX_PAGE_FETCH_BYTES = 640 * 1024
     private const val BROWSER_USER_AGENT =
         "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Mobile Safari/537.36"
     private const val WIKI_USER_AGENT =
@@ -45,8 +48,27 @@ object MicroWebSearch {
     private data class HttpFetchResult(
         val body: String? = null,
         val statusCode: Int? = null,
-        val failureReason: String? = null
+        val failureReason: String? = null,
+        val finalUrl: String? = null
     )
+
+    internal data class DeepFetchResult(
+        val requestedUrl: String,
+        val resolvedUrl: String,
+        val httpStatus: Int?,
+        val extractedChars: Int,
+        val chunksKept: Int,
+        val mode: String,
+        val text: String,
+        val error: String? = null
+    ) {
+        fun toLogLine(): String {
+            val statusLabel = httpStatus?.toString() ?: (error ?: "none")
+            val shortReq = requestedUrl.take(72)
+            val shortRes = resolvedUrl.take(72)
+            return "[DeepFetch] $shortReq -> $shortRes -> http=$statusLabel -> chars=$extractedChars -> chunks=$chunksKept -> mode=$mode"
+        }
+    }
 
     private val STOP_WORDS = setOf(
         "the", "a", "an", "and", "or", "but", "in", "on", "at", "to", "for", "of", "with", "by",
@@ -57,12 +79,48 @@ object MicroWebSearch {
         "lookup", "latest", "current", "explain", "give", "summary", "summarize", "compare", "vs",
         "versus", "you", "your", "my", "some", "any", "into", "over", "after", "before", "between",
         "under", "again", "then", "just", "only", "very", "more", "most", "much", "many", "also",
-        "like", "know", "want", "alright", "okay", "ok", "next", "question", "another", "hey",
-        "hi", "hello", "well", "now", "so", "story", "history", "really", "actually", "going",
-        "got", "get", "getting", "make", "makes", "up", "happening", "happened", "deal", "matter",
-        "wrong", "stuff", "things", "time", "people", "think", "feel", "saying", "seriously",
-        "literally", "basically", "honestly", "earth", "hell", "heck", "damn", "dammit", "crap",
-        "fuck", "fucking", "shit", "wtf", "freaking", "bloody"
+        "like", "know", "want", "need", "help", "alright", "okay", "ok", "next", "question",
+        "another", "hey", "hi", "hello", "well", "now", "so", "story", "history", "really",
+        "actually", "going", "got", "get", "getting", "make", "makes", "making", "made", "up",
+        "happening", "happened", "deal", "matter", "wrong", "stuff", "things", "time", "people",
+        "think", "feel", "saying", "seriously", "literally", "basically", "honestly", "earth",
+        "hell", "heck", "damn", "dammit", "crap", "fuck", "fucking", "shit", "wtf", "freaking",
+        "bloody", "im", "am", "dont", "cant", "wont", "isnt", "arent", "didnt", "doesnt",
+        "shouldnt", "wouldnt", "couldnt", "thats", "theres", "heres", "youre", "theyre", "weve",
+        "ive", "ill", "lets", "let", "there", "here", "everyone", "everybody", "someone",
+        "somebody", "anyone", "anybody", "nobody", "allow", "allowed", "allowing", "away",
+        "him", "his", "her", "hers", "she", "he", "them", "their", "theirs", "they", "our",
+        "ours", "us", "we", "worried", "scared", "imagining", "imagine", "chance", "possible",
+        "other", "others", "asked", "though", "said", "says", "still", "even", "ever", "never",
+        "always", "every", "each", "all", "both", "few", "none", "nothing", "something",
+        "anything", "everything", "yeah", "yes", "no", "nah", "wait", "hmm", "thanks", "thank",
+        "put", "does"
+    )
+
+    /**
+     * Valid search qualifiers that help steer ranking/RSS queries, but are too generic to satisfy
+     * the hard core-entity relevance gate on their own (prevents "Season 2" or "2026 Flagship"
+     * from pulling unrelated TV shows, basketball cards, or S&P 500 news).
+     */
+    private val GENERIC_DESCRIPTOR_WORDS = setOf(
+        "season", "episode", "chapter", "volume", "vol", "level", "round", "tier", "day", "week",
+        "month", "year", "page", "specs", "spec", "specifications", "price", "prices", "pricing",
+        "cost", "review", "reviews", "feature", "features", "comparison", "compare", "benchmark",
+        "benchmarks", "flagship", "flagships", "best", "top", "new", "upcoming", "latest",
+        "recent", "last", "news", "update", "updates", "info", "part", "full", "series", "movie",
+        "show", "list", "guide", "buyer", "buyers", "worth", "good", "bad", "better", "worst",
+        "winner", "face", "off", "behaviour", "behavior", "analyse", "analyze", "analysis",
+        "difference", "differences", "versus", "vs", "pro", "max", "plus", "ultra", "gen",
+        "edition", "mini", "lite", "dr", "mr", "mrs", "ms", "st", "tv", "phone", "phones",
+        "smartphone", "smartphones", "january", "february", "march", "april", "may", "june",
+        "july", "august", "september", "october", "november", "december", "jan", "feb", "mar",
+        "apr", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec"
+    )
+
+    private val CORE_ENTITY_SYNONYMS = mapOf(
+        "ram" to setOf("dram", "ddr4", "ddr5", "hbm", "hbm3", "hbm4", "sodimm", "sodimms", "dimm", "dimms", "memory", "kit", "kits", "modules"),
+        "cpu" to setOf("processor", "processors", "soc", "chipset", "core", "cores"),
+        "gpu" to setOf("graphics", "radeon", "geforce", "rtx", "adreno", "mali")
     )
 
     private val CONVERSATIONAL_PREFIX = Regex(
@@ -85,19 +143,110 @@ object MicroWebSearch {
         RegexOption.IGNORE_CASE
     )
 
+    private val DEFINITION_INTENT_PATTERN = Regex(
+        """\b(define|definition|meaning|dictionary|grammar|spell|synonym|antonym|login|sign in|download app|play store|app store)\b""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val PRONOUN_FOLLOWUP_PATTERN = Regex(
+        """\b(him|his|her|hers|he|she|they|them|their|theirs|it|its)\b""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val ELLIPTICAL_FOLLOWUP_PATTERN = Regex(
+        """^(?:what|how)\s+about\b|^and\s+(?:the|what|how|his|her|their)\b|\bother\s+(?:20\d{2}\s+)?[a-z]+\b|^i\s+asked\s+(?:for|about)\b|^why\s+does\s+everyone\b""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val PHONE_TOPIC_PATTERN = Regex(
+        """\b(iphone|samsung|galaxy|pixel|xiaomi|oneplus|oppo|vivo|iqoo|redmi|poco|snapdragon|dimensity|helio|unisoc|flagship|smartphone|android phone)\b""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val TV_CHARACTER_PATTERN = Regex(
+        """\b(dr\.?\s+house|gregory\s+house|house\s+m\.?d\.?|house\s+md|season\s+\d+|episode\s+\d+)\b""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val HOUSE_MD_QUERY_PATTERN = Regex(
+        """\b(dr\.?\s+house|gregory\s+house|house\s+m\.?d\.?|house\s+md)\b""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val HOUSE_OF_DRAGON_PATTERN = Regex(
+        """\bhouse of the dragon\b""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val REAL_ESTATE_OR_FIRE_NOISE_PATTERN = Regex(
+        """\b(villard houses|carriage house|house fire|fire department|for sale|real estate|bedrooms?|bathrooms?|zillow|redfin|mls\s*#)\b""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val HEALTH_URGENT_WORDS = setOf(
+        "rabies", "bite", "bitten", "vaccine", "vaccination", "pep", "hospital", "clinic",
+        "emergency", "poison", "poisoning", "venom", "infection", "infected", "symptoms",
+        "treatment", "dengue", "malaria", "tetanus", "sepsis", "stroke", "exposure"
+    )
+
+    private val SEASON_EPISODE_PATTERN = Regex(
+        """\b(season\s+\d+(?:\s+episode\s+\d+)?|s\d{1,2}e\d{1,2})\b""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val SEASON_NUMBER_PATTERN = Regex(
+        """\b(?:season\s+(\d{1,2})|s(\d{1,2})e\d{1,2})\b""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val THE_BEAR_QUERY_PATTERN = Regex(
+        """\bthe\s+bear\b""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val BJ_AND_THE_BEAR_PATTERN = Regex(
+        """\bb\.?\s*j\.?\s+and\s+the\s+bear\b""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val SPEC_OR_COMPARE_QUERY_PATTERN = Regex(
+        """\b(compare|vs\.?|versus|specs?|specifications?|battery|weight|price|prices|pricing|hours?|review|reviews|benchmark|gps)\b""",
+        RegexOption.IGNORE_CASE
+    )
+
+    private val MARKETPLACE_DOMAINS = setOf(
+        "tokopedia.com", "shopee.co.id", "shopee.com", "lazada.co.id", "lazada.com",
+        "bukalapak.com", "blibli.com", "aliexpress.com", "ebay.com"
+    )
+
     private val BOILERPLATE_MARKERS = listOf(
         "accept cookies", "cookie policy", "privacy policy", "terms of service", "terms of use",
         "sign up", "log in", "subscribe", "newsletter", "all rights reserved", "javascript",
         "click here", "read more about our", "skip to content", "enable cookies", "copyright",
-        "advertisement", "sponsored content", "manage preferences"
+        "advertisement", "sponsored content", "manage preferences", "301 moved permanently",
+        "403 forbidden", "404 not found"
+    )
+
+    private val NOISE_DOMAINS = setOf(
+        "dictionary.cambridge.org", "merriam-webster.com", "vocabulary.com",
+        "thefreedictionary.com", "dictionary.com", "acronymfinder.com", "abbreviations.com",
+        "urbandictionary.com", "play.google.com", "apps.apple.com", "realtor.com",
+        "zillow.com", "redfin.com", "trulia.com", "support.microsoft.com", "elevenforum.com",
+        "pinkbike.com", "imo.im", "about.instagram.com", "instagram.com", "facebook.com"
     )
 
     private val HIGH_AUTHORITY_DOMAINS = setOf(
         "reuters.com", "apnews.com", "bbc.com", "bbc.co.uk", "npr.org", "bloomberg.com",
         "cnbc.com", "ft.com", "wsj.com", "theverge.com", "arstechnica.com", "tomshardware.com",
-        "anandtech.com", "techpowerup.com", "nasa.gov", "space.com", "timeanddate.com",
-        "myanimelist.net", "anilist.co", "animenewsnetwork.com", "ign.com", "rottentomatoes.com",
-        "metacritic.com", "reddit.com", "wikipedia.org"
+        "tomsguide.com", "techradar.com", "soundguys.com", "rtings.com", "anandtech.com",
+        "techpowerup.com", "gsmarena.com", "notebookcheck.net", "nanoreview.net",
+        "wareable.com", "dcrainmaker.com", "runrepeat.com", "outdoorgearlab.com",
+        "slashfilm.com", "mashable.com", "collider.com", "avclub.com", "vulture.com",
+        "yahoo.com", "kimovil.com", "nasa.gov", "space.com", "timeanddate.com",
+        "myanimelist.net", "anilist.co", "animenewsnetwork.com", "ign.com",
+        "rottentomatoes.com", "metacritic.com", "wikipedia.org", "fandom.com",
+        "kemkes.go.id", "cdc.gov", "who.int", "alodokter.com", "halodoc.com",
+        "suarasurabaya.net"
     )
 
     data class QueryFacets(
@@ -124,6 +273,8 @@ object MicroWebSearch {
         val hit: RawSearchHit,
         val sentence: String,
         val tokens: Set<String>,
+        val titleTokens: Set<String>,
+        val effectiveEntityTag: String?,
         val score: Double
     )
 
@@ -133,7 +284,12 @@ object MicroWebSearch {
         val sources: List<WebSourceRef>,
         val estimatedTokens: Int,
         val scannedCandidates: Int,
-        val errorMessage: String? = null
+        val errorMessage: String? = null,
+        val todayLabel: String = java.text.SimpleDateFormat("d MMM yyyy", Locale.US).format(java.util.Date()),
+        val condensedFromTokens: Int? = null,
+        val diagnostics: List<String> = emptyList(),
+        val deepPagesFetched: Int = 0,
+        val deepPagesAttempted: Int = 0
     ) {
         val hasEvidence: Boolean get() = contextBlock.isNotBlank() && sources.isNotEmpty()
     }
@@ -157,8 +313,10 @@ object MicroWebSearch {
             .toList()
 
         // Normalize versioned model/product names like "GPT 1" -> "gpt-1", "iPhone 17" -> "iphone-17"
+        // Skip generic structural labels like "Season 2" or "Episode 2" so they never trigger comparison mode.
         val versionRegex = Regex("""\b([a-zA-Z]{2,})\s+(\d{1,2})\b""")
         val versionTokens = versionRegex.findAll(stripped)
+            .filter { m -> m.groupValues[1].lowercase(Locale.ROOT) !in GENERIC_DESCRIPTOR_WORDS }
             .map { "${it.groupValues[1].lowercase(Locale.ROOT)}-${it.groupValues[2]}" }
             .distinct()
             .toList()
@@ -168,7 +326,8 @@ object MicroWebSearch {
             .map { it.value.lowercase(Locale.ROOT) }
             .toSet()
 
-        val alphaWords = stripped
+        val normalizedForTokens = normalizeAcronyms(stripped)
+        val alphaWords = normalizedForTokens
             .replace(Regex("[^a-zA-Z0-9\\s\\-']"), " ")
             .lowercase(Locale.ROOT)
             .replace("'", "")
@@ -225,28 +384,192 @@ object MicroWebSearch {
         )
     }
 
+    /**
+     * Zero-LLM coreference resolver for multi-turn follow-up searches.
+     * Rewrites unresolved pronouns ("why does everyone allow him to get away with it") or
+     * elliptical follow-ups ("what about the other 2026 flagships") using the most recent
+     * topical user turn from [priorHistory] with 0ms inference overhead.
+     */
+    fun resolveFollowUpQuery(
+        rawPrompt: String,
+        priorHistory: List<Pair<String, String>>
+    ): String {
+        val current = rawPrompt.trim()
+        if (current.isEmpty() || priorHistory.isEmpty()) return current
+        val hasPronoun = PRONOUN_FOLLOWUP_PATTERN.containsMatchIn(current)
+        val isElliptical = ELLIPTICAL_FOLLOWUP_PATTERN.containsMatchIn(current) ||
+            Regex("""\b(that|this)\s+(episode|scene|movie|show|season|phone|device|chip)\b""", RegexOption.IGNORE_CASE)
+                .containsMatchIn(current)
+        if (!hasPronoun && !isElliptical) return current
+
+        val indexedUserTurns = priorHistory.withIndex()
+            .filter { (_, pair) -> pair.first.equals("user", ignoreCase = true) && pair.second.isNotBlank() }
+            .asReversed()
+        if (indexedUserTurns.isEmpty()) return current
+
+        // Prefer the most recent prior user turn that introduces concrete entity keywords
+        val anchorEntry = indexedUserTurns.firstOrNull { (_, pair) ->
+            extractCoreEntities(extractFacets(pair.second.trim()).keywords).isNotEmpty()
+        } ?: indexedUserTurns.first()
+        val anchorTurn = anchorEntry.value.second.trim()
+        val followingAssistantTurn = priorHistory
+            .drop(anchorEntry.index + 1)
+            .firstOrNull { (role, text) -> role.equals("assistant", ignoreCase = true) && text.isNotBlank() }
+            ?.second
+            ?.trim()
+            .orEmpty()
+
+        val anchorFacets = extractFacets(anchorTurn)
+        val currentFacets = extractFacets(current)
+        val currentKwSet = currentFacets.keywords.toSet()
+
+        // Special domain anchoring: "other 2026 flagships" after a phone comparison
+        if (current.contains("flagship", ignoreCase = true) &&
+            PHONE_TOPIC_PATTERN.containsMatchIn(anchorTurn) &&
+            !PHONE_TOPIC_PATTERN.containsMatchIn(current)
+        ) {
+            return "$current smartphones phones"
+        }
+
+        val anchorCore = extractCoreEntities(anchorFacets.keywords)
+            .filter { it !in currentKwSet }
+            .take(3)
+            .toMutableList()
+        if (anchorCore.isEmpty()) return current
+
+        // Preserve dotted TV/medical qualifier like "M.D." alongside "house" so it never collapses to bare "house"
+        if (HOUSE_MD_QUERY_PATTERN.containsMatchIn(anchorTurn) ||
+            HOUSE_MD_QUERY_PATTERN.containsMatchIn(followingAssistantTurn)
+        ) {
+            if ("md" !in anchorCore && "md" !in currentKwSet) {
+                val houseIdx = anchorCore.indexOf("house")
+                if (houseIdx >= 0) anchorCore.add(houseIdx + 1, "md")
+            }
+            if (followingAssistantTurn.contains("gregory house", ignoreCase = true) &&
+                "gregory" !in anchorCore && "gregory" !in currentKwSet
+            ) {
+                anchorCore.add("gregory")
+            }
+        }
+
+        // Supplement single/short user anchor with a high-signal quoted title or named entity from the assistant turn
+        // (e.g., Breaking Bad S4E11 -> "Crawl Space", "Walter White")
+        if (followingAssistantTurn.isNotEmpty() && anchorCore.size <= 3) {
+            val quotedTitle = Regex(""""([A-Z][A-Za-z0-9\s:'\-]{2,28})"""")
+                .find(followingAssistantTurn)?.groupValues?.get(1)?.trim()
+            if (!quotedTitle.isNullOrBlank()) {
+                val qLower = quotedTitle.lowercase(Locale.ROOT)
+                if (!current.contains(qLower, ignoreCase = true) &&
+                    anchorCore.none { it.equals(qLower, ignoreCase = true) } &&
+                    qLower.split(" ").size <= 3
+                ) {
+                    anchorCore.add(qLower)
+                }
+            }
+        }
+
+        val preserveEpisodeRef = Regex("""\b(that|this)\s+episode\b""", RegexOption.IGNORE_CASE)
+            .containsMatchIn(current)
+        val episodeSuffix = if (preserveEpisodeRef) {
+            SEASON_EPISODE_PATTERN.find(anchorTurn)?.value?.lowercase(Locale.ROOT)?.let { " $it" }.orEmpty()
+        } else {
+            ""
+        }
+
+        val anchorPrefix = buildString {
+            // Preserve short honorific "dr" if paired with a name like "house"
+            val firstWord = anchorCore.first()
+            if (anchorTurn.contains(Regex("\\bdr\\.?\\s+${Regex.escape(firstWord)}\\b", RegexOption.IGNORE_CASE)) ||
+                followingAssistantTurn.contains(Regex("\\bdr\\.?\\s+(?:gregory\\s+)?${Regex.escape(firstWord)}\\b", RegexOption.IGNORE_CASE))
+            ) {
+                append("dr ")
+            }
+            append(anchorCore.distinct().take(4).joinToString(" "))
+            append(episodeSuffix)
+        }.trim()
+        return "$anchorPrefix $current".trim()
+    }
+
+    private fun normalizeAcronyms(text: String): String = text
+        .replace(Regex("""\bm\.d\.(?!\w)|\bm\.d\b""", RegexOption.IGNORE_CASE), "md")
+        .replace(Regex("""\bu\.s\.(?!\w)|\bu\.s\b""", RegexOption.IGNORE_CASE), "us")
+        .replace(Regex("""\bu\.k\.(?!\w)|\bu\.k\b""", RegexOption.IGNORE_CASE), "uk")
+        .replace(Regex("""\bt\.v\.(?!\w)|\bt\.v\b""", RegexOption.IGNORE_CASE), "tv")
+        .replace(Regex("""\bdr\.\s+""", RegexOption.IGNORE_CASE), "dr ")
+
+    private fun extractCoreEntities(keywords: List<String>): List<String> {
+        return keywords.filter { kw ->
+            kw.length >= 2 &&
+                kw !in STOP_WORDS &&
+                kw !in GENERIC_DESCRIPTOR_WORDS &&
+                !kw.matches(Regex("^20\\d{2}$")) &&
+                !kw.matches(Regex("^\\d{1,3}$"))
+        }
+    }
+
+    private fun matchesWordOrPhrase(lowerText: String, tokenSet: Set<String>, key: String): Boolean {
+        val cleanKey = key.trim().lowercase(Locale.ROOT)
+        if (cleanKey.isEmpty()) return false
+        if (!cleanKey.contains(' ') && !cleanKey.contains('-')) {
+            return cleanKey in tokenSet
+        }
+        val escaped = cleanKey.replace("-", " ")
+            .split(Regex("\\s+"))
+            .filter { it.isNotEmpty() }
+            .joinToString("[\\s\\-]+") { Regex.escape(it) }
+        return Regex("""\b$escaped\b""").containsMatchIn(lowerText)
+    }
+
     private fun detectSubQueries(prompt: String, versionTokens: List<String>): List<String> {
         // Explicit versioned pairs like "gpt 1 and gpt 2" -> ["gpt-1", "gpt-2"]
-        if (versionTokens.size in 2..3) {
+        if (versionTokens.size in 2..3 &&
+            !prompt.contains(Regex("""\b(?:compare|vs\.?|versus)\b""", RegexOption.IGNORE_CASE))
+        ) {
             return versionTokens.take(2)
         }
-        // "compare X and Y" / "X vs Y" / "story of X and Y"
-        val pairMatch = Regex(
-            """\b(?:compare|difference between|story of|history of)?\s*([a-zA-Z0-9][a-zA-Z0-9\s\-]{1,28}?)\s+(?:vs\.?|versus|and)\s+([a-zA-Z0-9][a-zA-Z0-9\s\-]{1,28}?)(?:[?.!,]|$)""",
+        // Strip trailing comparison facets like "in specs, price, reviews and features"
+        val trimmedForPair = prompt
+            .replace(Regex("""\s+\b(?:in|on|for|across|by|with\s+respect\s+to)\s+(?:specs?|specifications?|price|prices|pricing|reviews?|features?|benchmarks?|camera|battery|display|gaming|performance).*$""", RegexOption.IGNORE_CASE), "")
+            .trim()
+
+        // Only allow "to" / "with" separators when explicitly preceded by "compare" so normal
+        // questions like "best phone to buy" or "what happened with nvidia" never split.
+        val comparePairMatch = Regex(
+            """\bcompare\s+([a-zA-Z0-9][a-zA-Z0-9\s\-]{1,36}?)\s+(?:vs\.?|versus|to|with|and)\s+([a-zA-Z0-9][a-zA-Z0-9\s\-]{1,36}?)(?:[?.!,]|$)""",
             RegexOption.IGNORE_CASE
-        ).find(prompt) ?: return emptyList()
+        ).find(trimmedForPair)
+
+        val pairMatch = comparePairMatch ?: Regex(
+            """\b(?:difference between|story of|history of)?\s*([a-zA-Z0-9][a-zA-Z0-9\s\-]{1,36}?)\s+(?:vs\.?|versus|and)\s+([a-zA-Z0-9][a-zA-Z0-9\s\-]{1,36}?)(?:[?.!,]|$)""",
+            RegexOption.IGNORE_CASE
+        ).find(trimmedForPair) ?: return if (versionTokens.size in 2..3) versionTokens.take(2) else emptyList()
 
         val left = cleanSubEntity(pairMatch.groupValues[1])
         val right = cleanSubEntity(pairMatch.groupValues[2])
-        if (left.isBlank() || right.isBlank() || left.equals(right, ignoreCase = true)) return emptyList()
-        if (left.split(" ").size > 4 || right.split(" ").size > 4) return emptyList()
-        return listOf(left, right)
+        if (left.isBlank() || right.isBlank() || left.equals(right, ignoreCase = true)) {
+            return if (versionTokens.size in 2..3) versionTokens.take(2) else emptyList()
+        }
+        // Reject conversational follow-on verbs like "... about and analyse dr house's behavior"
+        val nonEntityRightLead = setOf(
+            "analyse", "analyze", "explain", "describe", "discuss", "tell", "show", "give",
+            "list", "check", "find", "review", "summarize", "summarise", "compare", "also"
+        )
+        if (right.substringBefore(' ') in nonEntityRightLead) {
+            return if (versionTokens.size in 2..3) versionTokens.take(2) else emptyList()
+        }
+        if (left.split(" ").size > 5 || right.split(" ").size > 5) {
+            return if (versionTokens.size in 2..3) versionTokens.take(2) else emptyList()
+        }
+        // Keep compact version tokens when both sides match simple "word N" pairs like "gpt 1 and gpt 2"
+        val leftNorm = left.replace(Regex("""^([a-z]+)\s+(\d{1,2})$"""), "$1-$2")
+        val rightNorm = right.replace(Regex("""^([a-z]+)\s+(\d{1,2})$"""), "$1-$2")
+        return listOf(leftNorm, rightNorm)
     }
 
     private fun cleanSubEntity(raw: String): String {
         val words = raw.trim().lowercase(Locale.ROOT)
             .split(Regex("\\s+"))
-            .dropWhile { it in STOP_WORDS }
+            .dropWhile { it in STOP_WORDS || it == "compare" }
             .dropLastWhile { it in STOP_WORDS }
         return words.joinToString(" ")
     }
@@ -258,11 +581,111 @@ object MicroWebSearch {
         query: String,
         hits: List<RawSearchHit>,
         tokenBudget: Int = DEFAULT_TOKEN_BUDGET,
-        maxSources: Int = 8
+        maxSources: Int = when {
+            tokenBudget >= 2200 -> 10
+            tokenBudget >= 1400 -> 8
+            tokenBudget >= 600 -> 6
+            else -> 5
+        }
     ): SearchResultBundle {
-        val safeBudget = tokenBudget.coerceIn(120, 1200)
+        val safeBudget = tokenBudget.coerceIn(120, 4000)
+        val maxBullets = when {
+            safeBudget >= 2200 -> 24
+            safeBudget >= 1400 -> 18
+            safeBudget >= 600 -> 10
+            else -> 7
+        }
+        val maxPerUrl = if (safeBudget >= 1400) 4 else 3
         val facets = extractFacets(query)
-        val validHits = hits.filter { isSafeHttpUrl(it.url) && it.snippet.isNotBlank() }
+        val allowsDefinitionOrApp = DEFINITION_INTENT_PATTERN.containsMatchIn(query)
+        val isTvQuery = TV_CHARACTER_PATTERN.containsMatchIn(query)
+        val isHouseMdQuery = HOUSE_MD_QUERY_PATTERN.containsMatchIn(query)
+        val isHouseDragonQuery = HOUSE_OF_DRAGON_PATTERN.containsMatchIn(query)
+        val isTheBearQuery = THE_BEAR_QUERY_PATTERN.containsMatchIn(query) &&
+            !BJ_AND_THE_BEAR_PATTERN.containsMatchIn(query)
+        val isSpecOrCompareQuery = SPEC_OR_COMPARE_QUERY_PATTERN.containsMatchIn(query) ||
+            facets.subQueries.size >= 2
+        val requestedSeasons = SEASON_NUMBER_PATTERN.findAll(query)
+            .mapNotNull { m -> (m.groupValues[1].ifEmpty { m.groupValues[2] }).toIntOrNull() }
+            .toSet()
+        val queryWantsImdb = Regex("""\b(imdb|cast|actor|actress|rating|ratings)\b""", RegexOption.IGNORE_CASE).containsMatchIn(query)
+        val queryWantsRealEstate = Regex("""\b(real estate|home|homes|house for sale|rent|property|mortgage|fire)\b""", RegexOption.IGNORE_CASE).containsMatchIn(query)
+
+        val coreEntities = extractCoreEntities(facets.keywords)
+        val requiredHealthTerms = coreEntities.filter { it in HEALTH_URGENT_WORDS }.toSet()
+        val subEntityList = facets.subQueries.map { sub ->
+            val clean = sub.replace("-", " ").lowercase(Locale.ROOT)
+            val coreTokens = extractCoreEntities(
+                clean.split(Regex("\\s+")).filter { it.length >= 2 }
+            ).toSet()
+            Triple(sub, clean, coreTokens)
+        }
+
+        val validHits = hits.filter { hit ->
+            if (!isSafeHttpUrl(hit.url) || hit.snippet.isBlank()) return@filter false
+            val domain = extractDomain(hit.url).lowercase(Locale.ROOT)
+            val urlLower = hit.url.lowercase(Locale.ROOT)
+            if (!allowsDefinitionOrApp) {
+                if (NOISE_DOMAINS.any { domain == it || domain.endsWith(".$it") }) return@filter false
+                if (urlLower.contains("/login") || urlLower.contains("/signin")) return@filter false
+            }
+            if (isSpecOrCompareQuery && MARKETPLACE_DOMAINS.any { domain == it || domain.endsWith(".$it") }) {
+                return@filter false
+            }
+            if (!queryWantsImdb && (domain == "imdb.com" || domain.endsWith(".imdb.com"))) return@filter false
+            if (isTvQuery && (domain == "house.gov" || domain.endsWith(".house.gov"))) return@filter false
+            val titleAndSnippetLower = "${hit.title} ${hit.snippet}".lowercase(Locale.ROOT)
+            val urlDecodedNorm = urlLower.replace('-', ' ').replace('_', ' ')
+            if (isHouseMdQuery) {
+                if (HOUSE_OF_DRAGON_PATTERN.containsMatchIn(titleAndSnippetLower) ||
+                    HOUSE_OF_DRAGON_PATTERN.containsMatchIn(urlDecodedNorm)
+                ) {
+                    return@filter false
+                }
+                if (!queryWantsRealEstate && REAL_ESTATE_OR_FIRE_NOISE_PATTERN.containsMatchIn(titleAndSnippetLower)) {
+                    return@filter false
+                }
+            }
+            if (isHouseDragonQuery && HOUSE_MD_QUERY_PATTERN.containsMatchIn(titleAndSnippetLower)) {
+                return@filter false
+            }
+            if (isTheBearQuery && (BJ_AND_THE_BEAR_PATTERN.containsMatchIn(titleAndSnippetLower) ||
+                    BJ_AND_THE_BEAR_PATTERN.containsMatchIn(urlDecodedNorm))
+            ) {
+                return@filter false
+            }
+            // Reject wrong-season headlines (e.g., "The Bear Season 5" when asked about "Season 3")
+            // unless the hit also references the requested season.
+            if (requestedSeasons.isNotEmpty()) {
+                val titleSeasons = SEASON_NUMBER_PATTERN.findAll(hit.title)
+                    .mapNotNull { m -> (m.groupValues[1].ifEmpty { m.groupValues[2] }).toIntOrNull() }
+                    .toSet()
+                if (titleSeasons.isNotEmpty() && titleSeasons.none { it in requestedSeasons }) {
+                    val snippetSeasons = SEASON_NUMBER_PATTERN.findAll(hit.snippet)
+                        .mapNotNull { m -> (m.groupValues[1].ifEmpty { m.groupValues[2] }).toIntOrNull() }
+                        .toSet()
+                    if (snippetSeasons.none { it in requestedSeasons }) {
+                        return@filter false
+                    }
+                }
+            }
+            // For urgent/health + location queries (e.g. "rabies in Surabaya"), reject hits that only mention
+            // the location without mentioning the health topic (prevents Surabaya Zoo articles from crowding out rabies care).
+            if (requiredHealthTerms.isNotEmpty()) {
+                val hitNorm = "$titleAndSnippetLower $urlDecodedNorm"
+                val hitToks = tokenizeContent(hitNorm)
+                if (requiredHealthTerms.none { it in hitToks }) {
+                    return@filter false
+                }
+            }
+            val snippetLower = hit.snippet.lowercase(Locale.ROOT)
+            if (snippetLower.contains("may refer to:") ||
+                (domain.contains("wikipedia.org") && snippetLower.contains("may refer to"))
+            ) {
+                return@filter false
+            }
+            true
+        }
         if (validHits.isEmpty()) {
             return SearchResultBundle(
                 query = facets.cleanedQuery,
@@ -305,21 +728,44 @@ object MicroWebSearch {
             if (BOILERPLATE_MARKERS.any { lower.contains(it) }) return@mapIndexedNotNull null
 
             val toks = sentenceTokensList[idx]
+            val titleToks = tokenizeContent(hit.title)
+            val combinedToks = toks + titleToks
+
+            // Determine matched sub-entity tags dynamically (even if hit came from a joint search)
+            val matchedSubTags = subEntityList.filter { (_, phrase, coreToks) ->
+                matchesWordOrPhrase(combinedLower, combinedToks, phrase) ||
+                    (coreToks.isNotEmpty() && coreToks.all { it in combinedToks })
+            }.map { it.first }
+
+            val effectiveTag = hit.entityTag ?: matchedSubTags.singleOrNull()
+
+            // Hard core-entity relevance gate: drop off-topic hits matching only "season", "2026", "flagship", etc.
+            var matchedCoreCount = 0
+            if (coreEntities.isNotEmpty()) {
+                matchedCoreCount = coreEntities.count { ce ->
+                    matchesWordOrPhrase(combinedLower, combinedToks, ce) ||
+                        CORE_ENTITY_SYNONYMS[ce]?.any { syn -> syn in combinedToks } == true
+                }
+                val matchesTaggedSub = matchedSubTags.isNotEmpty() || hit.entityTag != null
+                if (matchedCoreCount == 0 && !matchesTaggedSub) return@mapIndexedNotNull null
+            }
 
             var score = 0.0
             var matchedKw = 0
             for (k in kwSet) {
                 val baseKey = k.replace("-", " ")
-                if (k in toks) {
+                if (matchesWordOrPhrase(lower, toks, k)) {
                     val df = (docFreq[k] ?: 1).toDouble()
                     val idf = ln((docCount + 1.0) / (df + 0.5)) + 0.6
                     score += idf * 1.4
                     matchedKw++
-                } else if (lower.contains(k) || lower.contains(baseKey)) {
-                    score += 0.8
+                } else if (matchesWordOrPhrase(titleLower, titleToks, k) || matchesWordOrPhrase(titleLower, titleToks, baseKey)) {
+                    score += 0.9
                     matchedKw++
                 }
-                if (titleLower.contains(k) || titleLower.contains(baseKey)) score += 0.55
+                if (matchesWordOrPhrase(titleLower, titleToks, k) || matchesWordOrPhrase(titleLower, titleToks, baseKey)) {
+                    score += 0.55
+                }
             }
 
             if (kwSet.isNotEmpty()) {
@@ -327,15 +773,23 @@ object MicroWebSearch {
                 score += coverage * 2.0
             }
 
+            // Reward hits covering multiple distinct query entities (e.g., BOTH "rabies" AND "surabaya")
+            if (matchedCoreCount >= 2 && subEntityList.isEmpty()) {
+                score += 1.6 * (matchedCoreCount - 1)
+            }
+
+            // Bonus when a single hit covers BOTH entities in a comparison query
+            if (matchedSubTags.size >= 2) score += 2.6
+
             for (phrase in facets.phrases) {
-                if (combinedLower.contains(phrase)) score += 3.2
+                if (matchesWordOrPhrase(combinedLower, combinedToks, phrase)) score += 3.2
             }
             for (bg in facets.bigrams) {
-                if (combinedLower.contains(bg)) score += 1.7
+                if (matchesWordOrPhrase(combinedLower, combinedToks, bg)) score += 1.7
             }
             if (facets.numbers.isNotEmpty()) {
                 for (num in facets.numbers) {
-                    if (combinedLower.contains(num)) score += 1.6
+                    if (matchesWordOrPhrase(combinedLower, combinedToks, num)) score += 1.6
                 }
             }
             // Boost recent dated items on freshness queries
@@ -346,11 +800,20 @@ object MicroWebSearch {
                 else if (Regex("\\b(19\\d{2}|200\\d|201\\d)\\b").containsMatchIn(lower) && pub.isBlank()) score -= 1.2
             }
             // Prefer dense factual statements containing dates/metrics/prices/units
-            if (Regex("\\$\\d|\\b(19|20)\\d{2}\\b|\\d+\\s*(%|gb|mb|tb|ghz|mhz|nm|km|mi|kg|ms|s|w|hz|fps|tok|billion|million)\\b", RegexOption.IGNORE_CASE)
-                    .containsMatchIn(sent)
-            ) {
-                score += 0.8
-            }
+            val hasNumericFact = Regex(
+                "\\$\\d|\\b(19|20)\\d{2}\\b|\\d+\\s*(%|gb|mb|tb|ghz|mhz|nm|km|mi|kg|ms|s|w|hz|fps|tok|mah|billion|million)\\b",
+                RegexOption.IGNORE_CASE
+            ).containsMatchIn(sent)
+            if (hasNumericFact) score += 0.9
+
+            // Penalize title-only Google News RSS stubs so richer snippets & rescued pages win
+            val isTitleOnlyRssStub = hit.url.contains("news.google.com") &&
+                (hit.snippet.length < 105 || hit.snippet.equals(hit.title, ignoreCase = true)) &&
+                !hasNumericFact
+            val rssPenalty = if (isTitleOnlyRssStub) 0.72 else 1.0
+
+            // Penalize bare brand/store homepages on spec/comparison queries so review pages win
+            val homepagePenalty = if (isSpecOrCompareQuery && isGenericHomepageUrl(hit.url)) 0.45 else 1.0
 
             val domainLower = extractDomain(hit.url).lowercase(Locale.ROOT)
             val authorityBoost = when {
@@ -362,13 +825,15 @@ object MicroWebSearch {
                 sent.length < 40 -> 0.85
                 else -> 0.88
             }
-            score = (score.coerceAtLeast(0.05)) * lenFactor * hit.sourceWeight * authorityBoost
+            score = (score.coerceAtLeast(0.05)) * lenFactor * hit.sourceWeight * authorityBoost * rssPenalty * homepagePenalty
 
-            if (score <= 0.12 && kwSet.isNotEmpty()) return@mapIndexedNotNull null
+            if (score <= 0.14 && kwSet.isNotEmpty()) return@mapIndexedNotNull null
             ScoredSentence(
                 hit = hit,
                 sentence = sent.trim(),
                 tokens = toks,
+                titleTokens = titleToks,
+                effectiveEntityTag = effectiveTag,
                 score = score
             )
         }.sortedByDescending { it.score }
@@ -381,13 +846,25 @@ object MicroWebSearch {
         val todayStr = java.text.SimpleDateFormat("d MMM yyyy", Locale.US).format(java.util.Date())
         val header = "[Web Evidence • Today: $todayStr • Query: ${facets.cleanedQuery}]"
         var usedTokens = AlternativeSwipeCodec.estimateTokens(header) + 2
+        val topScore = scored.firstOrNull()?.score ?: 0.0
 
-        fun tryAdd(cand: ScoredSentence): Boolean {
-            if (lines.size >= 12) return false
+        fun tryAdd(cand: ScoredSentence, bypassRelativeCutoff: Boolean = false): Boolean {
+            if (lines.size >= maxBullets) return false
             if (sourceIndexByUrl.size >= maxSources && cand.hit.url !in sourceIndexByUrl) return false
             val currentForUrl = perUrlCount[cand.hit.url] ?: 0
-            if (currentForUrl >= 3) return false
+            if (currentForUrl >= maxPerUrl) return false
+            if (!bypassRelativeCutoff && lines.size >= 2 && topScore > 0.0 && cand.score < topScore * 0.36) {
+                return false
+            }
             if (selected.any { jaccardSimilarity(it.tokens, cand.tokens) > 0.52 }) return false
+            // Collapse duplicate Google News comparison headlines from different outlets (max 2 similar titles)
+            if (cand.hit.url.contains("news.google.com") && cand.titleTokens.size >= 3) {
+                val similarTitleCount = selected
+                    .map { it.hit.url to it.titleTokens }
+                    .distinctBy { it.first }
+                    .count { it.first != cand.hit.url && jaccardSimilarity(it.second, cand.titleTokens) > 0.58 }
+                if (similarTitleCount >= 2) return false
+            }
 
             val existingRef = sourceIndexByUrl[cand.hit.url]
             val idx = existingRef?.index ?: (sourceIndexByUrl.size + 1)
@@ -395,14 +872,17 @@ object MicroWebSearch {
             val label = cand.hit.publisher?.takeIf { it.isNotBlank() }?.take(28)
                 ?: cand.hit.title.trim().take(54).ifEmpty { domain }
             val dateSuffix = cand.hit.publishedDate?.takeIf { it.isNotBlank() }?.let { " • $it" }.orEmpty()
-            val clippedFact = trimToClause(cand.sentence, 320)
-            val bullet = "[$idx] $label ($domain$dateSuffix): $clippedFact"
+            val maxBulletChars = if (safeBudget >= 1400) 400 else 320
+            val clippedFact = FastBM25.sanitizeNumbersForFp16(trimToClause(cand.sentence, maxBulletChars))
+            val rawBullet = "[$idx] $label ($domain$dateSuffix): $clippedFact"
+            val bullet = "<source id=\"$idx\" type=\"web_excerpt\">$rawBullet</source>"
             val bulletTokens = AlternativeSwipeCodec.estimateTokens(bullet) + 1
 
             if (lines.isNotEmpty() && usedTokens + bulletTokens > safeBudget) {
                 if (lines.size >= 4) return false
-                val shorterFact = trimToClause(cand.sentence, 180)
-                val shorterBullet = "[$idx] $label$dateSuffix: $shorterFact"
+                val shorterFact = FastBM25.sanitizeNumbersForFp16(trimToClause(cand.sentence, 180))
+                val shorterRaw = "[$idx] $label$dateSuffix: $shorterFact"
+                val shorterBullet = "<source id=\"$idx\" type=\"web_excerpt\">$shorterRaw</source>"
                 val shorterToks = AlternativeSwipeCodec.estimateTokens(shorterBullet) + 1
                 if (usedTokens + shorterToks > safeBudget) return false
                 lines.add(shorterBullet)
@@ -426,16 +906,21 @@ object MicroWebSearch {
             return true
         }
 
-        // Pass 1: guarantee at least 1 top bullet per distinct sub-query entity tag
-        val entityTags = scored.mapNotNull { it.hit.entityTag }.distinct()
+        // Pass 1: guarantee balanced slots per distinct sub-query entity tag (up to 2 slots each on normal+ budgets)
+        val entityTags = scored.mapNotNull { it.effectiveEntityTag }.distinct()
         if (entityTags.size >= 2) {
-            for (tag in entityTags) {
-                scored.firstOrNull { it.hit.entityTag == tag }?.let { tryAdd(it) }
+            val quotaPerEntity = if (safeBudget >= 450 && maxSources >= 5) 2 else 1
+            for (round in 0 until quotaPerEntity) {
+                for (tag in entityTags) {
+                    val picks = scored.filter { it.effectiveEntityTag == tag && it !in selected }
+                    val pick = picks.firstOrNull { cand -> cand.hit.url !in sourceIndexByUrl } ?: picks.firstOrNull()
+                    if (pick != null) tryAdd(pick, bypassRelativeCutoff = round == 0)
+                }
             }
         }
-        // Pass 2: fill remaining budget globally by highest score
+        // Pass 2: fill remaining budget globally by highest score (subject to relative cutoff)
         for (cand in scored) {
-            if (lines.size >= 12) break
+            if (lines.size >= maxBullets) break
             if (cand in selected) continue
             tryAdd(cand)
         }
@@ -461,7 +946,8 @@ object MicroWebSearch {
             contextBlock = block,
             sources = sourceIndexByUrl.values.toList(),
             estimatedTokens = AlternativeSwipeCodec.estimateTokens(block),
-            scannedCandidates = rawSentences.size
+            scannedCandidates = rawSentences.size,
+            todayLabel = todayStr
         )
     }
 
@@ -471,7 +957,9 @@ object MicroWebSearch {
      */
     suspend fun search(
         rawPrompt: String,
-        tokenBudget: Int = DEFAULT_TOKEN_BUDGET
+        tokenBudget: Int = DEFAULT_TOKEN_BUDGET,
+        deepPageFetch: Boolean = false,
+        useReaderFallback: Boolean = false
     ): SearchResultBundle = withContext(Dispatchers.IO) {
         val facets = extractFacets(rawPrompt)
         if (facets.cleanedQuery.isBlank()) {
@@ -488,7 +976,7 @@ object MicroWebSearch {
         val failures = java.util.Collections.synchronizedList(mutableListOf<String>())
         val newsWeight = if (facets.isFreshnessQuery) 1.45 else 1.05
         val bingWeight = if (facets.isFreshnessQuery) 1.35 else 1.15
-        val wikiWeight = if (facets.isFreshnessQuery) 0.55 else 1.22
+        val wikiWeight = if (facets.isFreshnessQuery) 0.72 else 1.25
 
         val combined = mutableListOf<RawSearchHit>()
         coroutineScope {
@@ -506,17 +994,34 @@ object MicroWebSearch {
             }
             val wikiMainDef = async {
                 if (facets.subQueries.size >= 2) {
-                    // Multi-entity split: fetch each entity separately so GPT-1 & GPT-2 both get hits
                     emptyList()
                 } else {
-                    fetchWikipediaExtracts(facets.cleanedQuery, failures, weight = wikiWeight)
+                    fetchWikipediaExtracts(
+                        query = facets.cleanedQuery,
+                        rankQuery = rawPrompt,
+                        failures = failures,
+                        weight = wikiWeight
+                    )
                 }
             }
             val subWikiDefs = facets.subQueries.take(2).map { sub ->
                 async {
-                    val w = fetchWikipediaExtracts(sub.replace("-", " "), failures, weight = 1.25, entityTag = sub)
-                    val b = fetchBingRss(sub.replace("-", " "), failures, weight = 1.1, entityTag = sub)
-                    w + b
+                    val subQueryText = sub.replace("-", " ")
+                    val w = async {
+                        fetchWikipediaExtracts(
+                            query = subQueryText,
+                            rankQuery = "$subQueryText $rawPrompt",
+                            failures = failures,
+                            weight = 1.28,
+                            entityTag = sub
+                        )
+                    }
+                    val b = async { fetchBingRss(subQueryText, failures, weight = 1.15, entityTag = sub) }
+                    val d = async {
+                        fetchDuckDuckGoHitsWithFallback(subQueryText, failures)
+                            .map { it.copy(entityTag = sub, sourceWeight = it.sourceWeight + 0.12) }
+                    }
+                    w.await() + b.await() + d.await()
                 }
             }
 
@@ -528,25 +1033,143 @@ object MicroWebSearch {
             subWikiDefs.forEach { combined.addAll(it.await()) }
         }
 
-        // Optional top-1 readable page rescue if snippets are sparse
-        if (combined.size < 2) {
-            val topUrl = combined.firstOrNull {
-                isSafeHttpUrl(it.url) &&
-                    !it.url.contains("news.google.com") &&
-                    !it.url.lowercase(Locale.ROOT).endsWith(".pdf")
-            }
-            if (topUrl != null) {
-                val rescuedText = runCatching { fetchReadablePageText(topUrl.url) }.getOrNull()
-                if (!rescuedText.isNullOrBlank()) {
-                    combined.add(
-                        RawSearchHit(
-                            title = topUrl.title,
-                            url = topUrl.url,
-                            snippet = rescuedText,
-                            sourceWeight = 1.05,
-                            entityTag = topUrl.entityTag
+        // Relaxed fallback query if strict query returned very few hits
+        if (combined.size < 3 && facets.keywords.size >= 3) {
+            val coreOnly = extractCoreEntities(facets.keywords)
+            val relaxed = (if (coreOnly.size >= 2) coreOnly else facets.keywords.filterNot { it.matches(Regex("^20\\d{2}$")) })
+                .take(4)
+                .joinToString(" ")
+            if (relaxed.isNotBlank() && !relaxed.equals(facets.cleanedQuery, ignoreCase = true)) {
+                coroutineScope {
+                    val b = async { fetchBingRss(relaxed, failures, weight = 0.95) }
+                    val w = async {
+                        fetchWikipediaExtracts(
+                            query = relaxed,
+                            rankQuery = rawPrompt,
+                            failures = failures,
+                            weight = 0.96
                         )
-                    )
+                    }
+                    combined.addAll(b.await())
+                    combined.addAll(w.await())
+                }
+            }
+        }
+
+        // Smart readable page rescue with Google News batchexecute URL resolution + FastBM25 chunking:
+        // 1) Prioritize direct non-redirect, non-homepage URLs (DDG/Bing/review domains).
+        // 2) If Deep Page Fetch is ON or we still lack candidates, decode up to 2 Google News RSS wrapper URLs
+        //    via the two-step batchexecute flow instead of blindly feeding news.google.com into HTML/r.jina.ai.
+        val isSpecQuery = SPEC_OR_COMPARE_QUERY_PATTERN.containsMatchIn(rawPrompt) || facets.subQueries.size >= 2
+        val rssStubRatio = if (combined.isNotEmpty()) {
+            combined.count { it.url.contains("news.google.com") }.toFloat() / combined.size.toFloat()
+        } else 0f
+        val rescueTargetCount = when {
+            deepPageFetch -> 3
+            facets.subQueries.size >= 2 -> 3
+            rssStubRatio >= 0.40f -> 2
+            combined.size < 2 -> 1
+            else -> 0
+        }
+        val diagnostics = java.util.Collections.synchronizedList(mutableListOf<String>())
+        var deepPagesAttempted = 0
+        var deepPagesFetched = 0
+
+        if (rescueTargetCount > 0) {
+            val baseFilter: (RawSearchHit) -> Boolean = { hit ->
+                val domain = extractDomain(hit.url).lowercase(Locale.ROOT)
+                isSafeHttpUrl(hit.url) &&
+                    !domain.contains("wikipedia.org") &&
+                    !domain.contains("reddit.com") &&
+                    !NOISE_DOMAINS.any { domain == it || domain.endsWith(".$it") } &&
+                    !(isSpecQuery && MARKETPLACE_DOMAINS.any { domain == it || domain.endsWith(".$it") }) &&
+                    !hit.url.lowercase(Locale.ROOT).endsWith(".pdf")
+            }
+            val directPool = combined
+                .distinctBy { it.url }
+                .filter { hit ->
+                    baseFilter(hit) &&
+                        !hit.url.contains("news.google.com") &&
+                        !(isSpecQuery && isGenericHomepageUrl(hit.url))
+                }
+                .sortedByDescending { hit ->
+                    val domain = extractDomain(hit.url).lowercase(Locale.ROOT)
+                    val isAuthority = HIGH_AUTHORITY_DOMAINS.any { domain == it || domain.endsWith(".$it") }
+                    hit.sourceWeight + if (isAuthority) 0.45 else 0.0
+                }
+
+            val directCandidates = if (facets.subQueries.size >= 2 && directPool.size >= 2) {
+                val perTag = directPool.groupBy { it.entityTag }
+                val balanced = mutableListOf<RawSearchHit>()
+                for (tag in facets.subQueries.take(2)) {
+                    perTag[tag]?.firstOrNull()?.let { balanced.add(it) }
+                }
+                perTag[null]?.firstOrNull()?.let { balanced.add(it) }
+                (balanced + directPool).distinctBy { it.url }.take(rescueTargetCount)
+            } else {
+                directPool.take(rescueTargetCount)
+            }
+
+            // Fill remaining slots from Google News RSS wrappers ONLY by decoding them first.
+            val gnewsBackfill = if (directCandidates.size < rescueTargetCount) {
+                val needed = rescueTargetCount - directCandidates.size
+                combined
+                    .distinctBy { it.url }
+                    .filter { hit -> baseFilter(hit) && hit.url.contains("news.google.com/rss/articles/") }
+                    .take(needed)
+            } else {
+                emptyList()
+            }
+
+            val candidates = directCandidates + gnewsBackfill
+            deepPagesAttempted = candidates.size
+            if (candidates.isNotEmpty()) {
+                coroutineScope {
+                    val fetched = candidates.map { topHit ->
+                        async {
+                            runCatching {
+                                fetchReadablePageWithDiagnostics(
+                                    url = topHit.url,
+                                    query = rawPrompt,
+                                    maxChunks = if (deepPageFetch) 5 else 4,
+                                    useReaderFallback = useReaderFallback
+                                )
+                            }.getOrElse { err ->
+                                DeepFetchResult(
+                                    requestedUrl = topHit.url,
+                                    resolvedUrl = topHit.url,
+                                    httpStatus = null,
+                                    extractedChars = 0,
+                                    chunksKept = 0,
+                                    mode = "err",
+                                    text = "",
+                                    error = err.javaClass.simpleName.ifEmpty { "exception" }
+                                )
+                            } to topHit
+                        }
+                    }
+                    for (def in fetched) {
+                        val (res, topHit) = def.await()
+                        val logLine = res.toLogLine()
+                        diagnostics.add(logLine)
+                        logDebug(logLine)
+                        if (res.text.isNotBlank()) {
+                            deepPagesFetched++
+                            // Replace the original stub hit so the resolved URL and BM25 body supersede the headline.
+                            combined.removeAll { it.url == topHit.url }
+                            combined.add(
+                                RawSearchHit(
+                                    title = topHit.title,
+                                    url = res.resolvedUrl,
+                                    snippet = res.text,
+                                    sourceWeight = 1.32,
+                                    publishedDate = topHit.publishedDate,
+                                    publisher = topHit.publisher,
+                                    entityTag = topHit.entityTag
+                                )
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -555,6 +1178,10 @@ object MicroWebSearch {
             query = rawPrompt,
             hits = combined,
             tokenBudget = tokenBudget
+        ).copy(
+            diagnostics = diagnostics.toList(),
+            deepPagesFetched = deepPagesFetched,
+            deepPagesAttempted = deepPagesAttempted
         )
 
         if (!distilled.hasEvidence) {
@@ -844,21 +1471,38 @@ object MicroWebSearch {
 
     private fun fetchWikipediaExtracts(
         query: String,
+        rankQuery: String = query,
         failures: MutableList<String>,
         weight: Double = 1.15,
         entityTag: String? = null
     ): List<RawSearchHit> {
         val encoded = URLEncoder.encode(query, "UTF-8")
+        // Fetch full plain-text article (no exintro=1!) so Plot/Specs/Battery/Price sections are scored by FastBM25.
         val apiUrl = "https://en.wikipedia.org/w/api.php?action=query&generator=search&gsrsearch=$encoded" +
-            "&gsrlimit=3&prop=extracts|info&inprop=url&exintro=1&explaintext=1&exchars=1400&format=json"
+            "&gsrlimit=3&prop=extracts|info&inprop=url&explaintext=1&exchars=8000&format=json"
         val res = httpGet(apiUrl, WIKI_USER_AGENT)
         val body = res.body
         if (body.isNullOrBlank()) {
             res.failureReason?.let { failures.add(it) }
             return emptyList()
         }
-        return runCatching { parseWikipediaExtractsJson(body, weight = weight, entityTag = entityTag) }
+        val hits = runCatching { parseWikipediaExtractsJson(body, weight = weight, entityTag = entityTag) }
             .getOrDefault(emptyList())
+        return hits.map { hit ->
+            val sanitized = FastBM25.sanitizeNumbersForFp16(hit.snippet)
+            val distilledSnippet = if (sanitized.length > 900) {
+                FastBM25.selectTopChunks(
+                    text = sanitized,
+                    query = rankQuery,
+                    maxChunks = 4,
+                    windowChars = 600,
+                    overlapChars = 120
+                ).joinToString(" ")
+            } else {
+                sanitized
+            }
+            hit.copy(snippet = distilledSnippet)
+        }
     }
 
     internal fun parseWikipediaExtractsJson(
@@ -890,40 +1534,282 @@ object MicroWebSearch {
         return out
     }
 
-    private fun fetchReadablePageText(url: String): String {
-        val html = httpGet(url, BROWSER_USER_AGENT).body ?: return ""
-        val withoutNoise = html
-            .replace(Regex("<script[^>]*>.*?</script>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), " ")
-            .replace(Regex("<style[^>]*>.*?</style>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), " ")
-            .replace(Regex("<(?:nav|header|footer|aside|noscript|svg)[^>]*>.*?</(?:nav|header|footer|aside|noscript|svg)>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), " ")
-        val paragraphs = Regex("<(?:p|li)[^>]*>(.*?)</(?:p|li)>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
-            .findAll(withoutNoise)
-            .map { cleanWhitespace(stripHtml(it.groupValues[1])) }
-            .filter { it.length in 45..420 }
-            .take(10)
-            .toList()
-        return paragraphs.joinToString(" ")
+    private fun fetchReadablePageWithDiagnostics(
+        url: String,
+        query: String,
+        maxChunks: Int = 4,
+        useReaderFallback: Boolean = false
+    ): DeepFetchResult {
+        var resolvedUrl = url
+        var decodeStatus: Int? = null
+        var decodeErr: String? = null
+
+        if (url.contains("news.google.com/rss/articles/") || url.contains("news.google.com/articles/")) {
+            val decoded = resolveGoogleNewsUrl(url)
+            resolvedUrl = decoded.first
+            decodeStatus = decoded.second
+            decodeErr = decoded.third
+            if (resolvedUrl.contains("news.google.com")) {
+                return DeepFetchResult(
+                    requestedUrl = url,
+                    resolvedUrl = resolvedUrl,
+                    httpStatus = decodeStatus,
+                    extractedChars = 0,
+                    chunksKept = 0,
+                    mode = "gnews_decode_failed",
+                    text = "",
+                    error = decodeErr ?: "redirect_unresolved"
+                )
+            }
+        }
+
+        val directRes = httpGet(
+            urlStr = resolvedUrl,
+            userAgent = BROWSER_USER_AGENT,
+            connectTimeoutMs = PAGE_CONNECT_TIMEOUT_MS,
+            readTimeoutMs = PAGE_READ_TIMEOUT_MS,
+            maxBytes = MAX_PAGE_FETCH_BYTES
+        )
+        val effectiveUrl = directRes.finalUrl?.takeIf { isSafeHttpUrl(it) } ?: resolvedUrl
+        val directExtracted = if (!directRes.body.isNullOrBlank()) extractReadableHtmlBody(directRes.body) else ""
+        var rawBody = directExtracted
+        var httpStatus = directRes.statusCode
+        var mode = if (directExtracted.length >= 220) "direct" else "direct_thin"
+        var err = directRes.failureReason
+
+        if (rawBody.length < 220 && useReaderFallback && isSafeHttpUrl(effectiveUrl)) {
+            val jinaRes = fetchJinaReaderText(effectiveUrl)
+            if (jinaRes.first.length > rawBody.length) {
+                rawBody = jinaRes.first
+                httpStatus = jinaRes.second ?: httpStatus
+                mode = "jina"
+                err = jinaRes.third
+            } else {
+                mode = "jina_failed"
+                err = jinaRes.third ?: err
+            }
+        }
+
+        if (rawBody.isBlank()) {
+            return DeepFetchResult(
+                requestedUrl = url,
+                resolvedUrl = effectiveUrl,
+                httpStatus = httpStatus ?: decodeStatus,
+                extractedChars = 0,
+                chunksKept = 0,
+                mode = mode,
+                text = "",
+                error = err ?: decodeErr ?: "empty_body"
+            )
+        }
+
+        val sanitized = FastBM25.sanitizeNumbersForFp16(rawBody)
+        val selectedChunks = if (sanitized.length > 700) {
+            FastBM25.selectTopChunks(
+                text = sanitized,
+                query = query,
+                maxChunks = maxChunks,
+                windowChars = 600,
+                overlapChars = 120
+            )
+        } else {
+            listOf(sanitized)
+        }
+        return DeepFetchResult(
+            requestedUrl = url,
+            resolvedUrl = effectiveUrl,
+            httpStatus = httpStatus ?: decodeStatus,
+            extractedChars = rawBody.length,
+            chunksKept = selectedChunks.size,
+            mode = mode,
+            text = selectedChunks.joinToString(" "),
+            error = err
+        )
     }
 
-    private fun httpGet(urlStr: String, userAgent: String): HttpFetchResult {
+    internal fun extractGoogleNewsArticleId(url: String): String? =
+        Regex("""news\.google\.com/(?:rss/)?articles/([A-Za-z0-9_\-]+)""")
+            .find(url)?.groupValues?.get(1)
+
+    internal fun parseGoogleNewsDecodeParams(html: String): Triple<String, String, String>? {
+        val id = Regex("""data-n-a-id\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+            .find(html)?.groupValues?.get(1) ?: return null
+        val ts = Regex("""data-n-a-ts\s*=\s*["'](\d+)["']""", RegexOption.IGNORE_CASE)
+            .find(html)?.groupValues?.get(1) ?: return null
+        val sg = Regex("""data-n-a-sg\s*=\s*["']([^"']+)["']""", RegexOption.IGNORE_CASE)
+            .find(html)?.groupValues?.get(1) ?: return null
+        return Triple(id, ts, sg)
+    }
+
+    internal fun parseBatchExecuteDecodedUrl(body: String): String? {
+        val unescaped = body.replace("\\\"", "\"").replace("\\/", "/")
+        val match = Regex("""\["garturlres"\s*,\s*"(https?://[^"]+)"""").find(unescaped)
+            ?: Regex("""garturlres.*?["'](https?://[^"'\s\\]+)""").find(unescaped)
+        val url = match?.groupValues?.get(1)?.replace("\\u003d", "=")?.replace("\\u0026", "&")
+        return url?.takeIf { isSafeHttpUrl(it) && !it.contains("news.google.com") }
+    }
+
+    /**
+     * Two-step Google News RSS wrapper decoder (2024+ format):
+     * 1) GET https://news.google.com/articles/<id> to obtain data-n-a-id/ts/sg.
+     * 2) POST https://news.google.com/_/DotsSplashUi/data/batchexecute to get the real publisher URL.
+     */
+    private fun resolveGoogleNewsUrl(rssUrl: String): Triple<String, Int?, String?> {
+        val articleId = extractGoogleNewsArticleId(rssUrl) ?: return Triple(rssUrl, null, "no_article_id")
+        val pageRes = httpGet(
+            urlStr = "https://news.google.com/articles/$articleId?hl=en-US&gl=US&ceid=US:en",
+            userAgent = BROWSER_USER_AGENT,
+            connectTimeoutMs = 2200,
+            readTimeoutMs = 2800
+        )
+        val landed = pageRes.finalUrl
+        if (!landed.isNullOrBlank() && isSafeHttpUrl(landed) && !landed.contains("news.google.com")) {
+            return Triple(landed, pageRes.statusCode, null)
+        }
+        val html = pageRes.body ?: return Triple(rssUrl, pageRes.statusCode, pageRes.failureReason ?: "gnews_html_empty")
+        val (id, ts, sg) = parseGoogleNewsDecodeParams(html)
+            ?: return Triple(rssUrl, pageRes.statusCode, "gnews_missing_params")
+
+        val payloadInner = "[\"garturlreq\",[[\"X\",\"X\",[\"X\",\"X\"],null,null,1,1,\"US:en\",null,1,null,null,null,null,null,0,1],\"X\",\"X\",1,[1,1,1],1,1,null,0,0,null,0],\"$id\",$ts,\"$sg\"]"
+        val escapedInner = JSONObject.quote(payloadInner)
+        val formBody = "f.req=" + URLEncoder.encode("[[[\"Fbv4je\",$escapedInner]]]", "UTF-8")
+
+        val postRes = httpPostForm(
+            urlStr = "https://news.google.com/_/DotsSplashUi/data/batchexecute",
+            formBody = formBody,
+            userAgent = BROWSER_USER_AGENT,
+            connectTimeoutMs = 2200,
+            readTimeoutMs = 2800
+        )
+        val decoded = postRes.body?.let { parseBatchExecuteDecodedUrl(it) }
+        return if (!decoded.isNullOrBlank()) {
+            Triple(decoded, postRes.statusCode, null)
+        } else {
+            Triple(rssUrl, postRes.statusCode ?: pageRes.statusCode, postRes.failureReason ?: "batchexecute_parse_miss")
+        }
+    }
+
+    internal fun isGenericHomepageUrl(url: String): Boolean = runCatching {
+        val path = URI(url).path.orEmpty().trim('/')
+        if (path.isEmpty()) return@runCatching true
+        val segments = path.split('/').filter { it.isNotEmpty() }
+        // Single locale segment like /en, /en-us, /id, /us, /en-id
+        segments.size == 1 && segments[0].matches(Regex("""^[a-z]{2}(?:-[a-z]{2})?$""", RegexOption.IGNORE_CASE))
+    }.getOrDefault(false)
+
+    private fun logDebug(message: String) {
+        runCatching { android.util.Log.d("MicroWebSearch", message) }
+    }
+
+    internal fun extractReadableHtmlBody(html: String): String {
+        val withoutNoise = html
+            .replace(Regex("<script[^>]*>.*?</script>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), " ")
+            .replace(Regex("<script[^>]*>.*$", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), " ")
+            .replace(Regex("<style[^>]*>.*?</style>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), " ")
+            .replace(Regex("<style[^>]*>.*$", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), " ")
+            .replace(Regex("<(?:nav|header|footer|aside|noscript|svg|form)[^>]*>.*?</(?:nav|header|footer|aside|noscript|svg|form)>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL)), " ")
+
+        // Focus on <article> or <main> when present and substantial to drop sidebar/footer noise.
+        val focusedHtml = Regex("<article\\b[^>]*>(.*?)</article>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+            .findAll(withoutNoise)
+            .map { it.groupValues[1] }
+            .maxByOrNull { it.length }
+            ?.takeIf { it.length >= 600 }
+            ?: Regex("<main\\b[^>]*>(.*?)</main>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+                .find(withoutNoise)?.groupValues?.get(1)
+                ?.takeIf { it.length >= 600 }
+            ?: withoutNoise
+
+        val rowRegex = Regex("<tr[^>]*>(.*?)</tr>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+        val cellRegex = Regex("<(?:td|th)[^>]*>(.*?)</(?:td|th)>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+        val tableRows = rowRegex.findAll(focusedHtml).mapNotNull { rowMatch ->
+            val cells = cellRegex.findAll(rowMatch.groupValues[1])
+                .map { cleanWhitespace(stripHtml(it.groupValues[1])) }
+                .filter { it.isNotBlank() }
+                .toList()
+            if (cells.size >= 2) {
+                val joined = "${cells[0]}: ${cells.drop(1).joinToString(" | ")}"
+                joined.takeIf { it.length in 16..520 }
+            } else {
+                cells.firstOrNull()?.takeIf { it.length in 24..520 }
+            }
+        }.filterNot { row ->
+            val lower = row.lowercase(Locale.ROOT)
+            BOILERPLATE_MARKERS.any { lower.contains(it) }
+        }.take(50).toList()
+
+        val withoutTables = rowRegex.replace(focusedHtml, " ")
+        val blocks = Regex("<(?:p|li|h[1-4])[^>]*>(.*?)</(?:p|li|h[1-4])>", setOf(RegexOption.IGNORE_CASE, RegexOption.DOT_MATCHES_ALL))
+            .findAll(withoutTables)
+            .map { cleanWhitespace(stripHtml(it.groupValues[1])) }
+            .filter { it.length in 24..520 }
+            .filterNot { block ->
+                val lower = block.lowercase(Locale.ROOT)
+                BOILERPLATE_MARKERS.any { lower.contains(it) }
+            }
+            .take(80)
+            .toList()
+
+        return (blocks + tableRows).joinToString(". ")
+    }
+
+    private fun fetchJinaReaderText(targetUrl: String): Triple<String, Int?, String?> {
+        val proxyUrl = "https://r.jina.ai/$targetUrl"
+        val res = httpGet(
+            urlStr = proxyUrl,
+            userAgent = WIKI_USER_AGENT,
+            connectTimeoutMs = 2500,
+            readTimeoutMs = 3500,
+            maxBytes = MAX_PAGE_FETCH_BYTES,
+            extraHeaders = mapOf(
+                "Accept" to "text/plain",
+                "X-Timeout" to "3"
+            )
+        )
+        val body = res.body ?: return Triple("", res.statusCode, res.failureReason ?: "jina_empty")
+        val cleaned = body.lines()
+            .map { it.trim() }
+            .filterNot { line ->
+                line.isEmpty() ||
+                    line.startsWith("URL Source:") ||
+                    line.startsWith("Markdown Content:") ||
+                    line.startsWith("![") ||
+                    BOILERPLATE_MARKERS.any { line.lowercase(Locale.ROOT).contains(it) }
+            }
+            .joinToString(" ")
+            .replace(Regex("\\[([^\\]]+)]\\([^)]+\\)"), "$1")
+            .take(16000)
+        return Triple(cleaned, res.statusCode, null)
+    }
+
+    private fun httpPostForm(
+        urlStr: String,
+        formBody: String,
+        userAgent: String,
+        connectTimeoutMs: Int = 2200,
+        readTimeoutMs: Int = 2800
+    ): HttpFetchResult {
         if (!isSafeHttpUrl(urlStr)) return HttpFetchResult(failureReason = "blocked url")
         val conn = runCatching { URL(urlStr).openConnection() as? HttpURLConnection }
             .getOrElse { return HttpFetchResult(failureReason = "offline") }
             ?: return HttpFetchResult(failureReason = "offline")
         return try {
-            conn.requestMethod = "GET"
-            conn.connectTimeout = CONNECT_TIMEOUT_MS
-            conn.readTimeout = READ_TIMEOUT_MS
+            val bytes = formBody.toByteArray(StandardCharsets.UTF_8)
+            conn.requestMethod = "POST"
+            conn.doOutput = true
+            conn.connectTimeout = connectTimeoutMs
+            conn.readTimeout = readTimeoutMs
             conn.instanceFollowRedirects = true
             conn.setRequestProperty("User-Agent", userAgent)
-            conn.setRequestProperty("Accept", "text/html,application/json;q=0.9,*/*;q=0.8")
-            conn.setRequestProperty("Accept-Language", "en-US,en;q=0.8")
+            conn.setRequestProperty("Content-Type", "application/x-www-form-urlencoded;charset=UTF-8")
+            conn.setRequestProperty("Content-Length", bytes.size.toString())
+            conn.outputStream.use { it.write(bytes) }
             val code = conn.responseCode
             if (code == 202 || code == 429) {
-                return HttpFetchResult(statusCode = code, failureReason = "rate-limited")
+                return HttpFetchResult(statusCode = code, failureReason = "rate-limited", finalUrl = conn.url?.toString())
             }
             if (code !in 200..299) {
-                return HttpFetchResult(statusCode = code, failureReason = "HTTP $code")
+                return HttpFetchResult(statusCode = code, failureReason = "HTTP $code", finalUrl = conn.url?.toString())
             }
             val text = conn.inputStream.use { input ->
                 val out = ByteArrayOutputStream()
@@ -937,7 +1823,60 @@ object MicroWebSearch {
                 }
                 String(out.toByteArray(), StandardCharsets.UTF_8)
             }
-            HttpFetchResult(body = text, statusCode = code)
+            HttpFetchResult(body = text, statusCode = code, finalUrl = conn.url?.toString())
+        } catch (_: java.net.SocketTimeoutException) {
+            HttpFetchResult(failureReason = "timeout")
+        } catch (e: Exception) {
+            HttpFetchResult(failureReason = e.javaClass.simpleName.ifEmpty { "network error" })
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun httpGet(
+        urlStr: String,
+        userAgent: String,
+        connectTimeoutMs: Int = CONNECT_TIMEOUT_MS,
+        readTimeoutMs: Int = READ_TIMEOUT_MS,
+        maxBytes: Int = MAX_FETCH_BYTES,
+        extraHeaders: Map<String, String> = emptyMap()
+    ): HttpFetchResult {
+        if (!isSafeHttpUrl(urlStr)) return HttpFetchResult(failureReason = "blocked url")
+        val conn = runCatching { URL(urlStr).openConnection() as? HttpURLConnection }
+            .getOrElse { return HttpFetchResult(failureReason = "offline") }
+            ?: return HttpFetchResult(failureReason = "offline")
+        return try {
+            conn.requestMethod = "GET"
+            conn.connectTimeout = connectTimeoutMs
+            conn.readTimeout = readTimeoutMs
+            conn.instanceFollowRedirects = true
+            conn.setRequestProperty("User-Agent", userAgent)
+            conn.setRequestProperty("Accept", extraHeaders["Accept"] ?: "text/html,application/json;q=0.9,*/*;q=0.8")
+            conn.setRequestProperty("Accept-Language", "en-US,en;q=0.8")
+            for ((k, v) in extraHeaders) {
+                if (!k.equals("Accept", ignoreCase = true)) conn.setRequestProperty(k, v)
+            }
+            val code = conn.responseCode
+            val landed = conn.url?.toString()
+            if (code == 202 || code == 429) {
+                return HttpFetchResult(statusCode = code, failureReason = "rate-limited", finalUrl = landed)
+            }
+            if (code !in 200..299) {
+                return HttpFetchResult(statusCode = code, failureReason = "HTTP $code", finalUrl = landed)
+            }
+            val text = conn.inputStream.use { input ->
+                val out = ByteArrayOutputStream()
+                val buf = ByteArray(4096)
+                var total = 0
+                while (total < maxBytes) {
+                    val read = input.read(buf, 0, minOf(buf.size, maxBytes - total))
+                    if (read <= 0) break
+                    out.write(buf, 0, read)
+                    total += read
+                }
+                String(out.toByteArray(), StandardCharsets.UTF_8)
+            }
+            HttpFetchResult(body = text, statusCode = code, finalUrl = landed)
         } catch (_: java.net.UnknownHostException) {
             HttpFetchResult(failureReason = "offline")
         } catch (_: java.net.ConnectException) {

@@ -20,12 +20,17 @@ import com.example.data.local.WebSourceCodec
 import com.example.data.local.resolveEffectiveRoleplayBoost
 import com.example.engine.CallTarget
 import com.example.engine.CallTurnResult
+import com.example.engine.CardCondenseField
+import com.example.engine.CardFieldDelta
+import com.example.engine.CondenseLevel
+import com.example.engine.ContextCondenser
 import com.example.engine.FrontierPromptOptimizer
 import com.example.engine.HardwareTelemetryProbe
 import com.example.engine.HybridOptimizer
 import com.example.engine.InferenceResult
 import com.example.engine.LiveTranscriberController
 import com.example.engine.MicroWebSearch
+import com.example.engine.ShortenedCardPreview
 import com.example.engine.TranscribeUiState
 import com.example.engine.Gemma4SectionRole
 import com.example.engine.KokoroPackVariant
@@ -73,6 +78,7 @@ import com.example.model.RoleplayBoostSettings
 import com.example.model.RoleplayBoostStyle
 import com.example.model.RooflineCalculator
 import com.example.model.RooflineReport
+import com.example.model.SearchSmartSettings
 import com.example.model.SlotRunPhase
 import com.example.model.SpeculativeMode
 import com.example.model.TranscribeEngineMode
@@ -89,6 +95,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
@@ -329,6 +336,35 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
         settingsStore.saveFrontierModeEnabled(enabled)
     }
 
+    private val _searchSmartSettings = MutableStateFlow(settingsStore.loadSearchSmartSettings())
+    val searchSmartSettings: StateFlow<SearchSmartSettings> = _searchSmartSettings.asStateFlow()
+
+    fun setSearchSmartSettings(settings: SearchSmartSettings) {
+        val clean = settings.copy(tokenBudget = settings.safeTokenBudget)
+        _searchSmartSettings.value = clean
+        settingsStore.saveSearchSmartSettings(clean)
+    }
+
+    // Bounded in-memory [DeepFetch] trace per assistant message ID for Logcat & chat exports (no Room migration needed)
+    private val deepFetchDiagnosticsByMsgId = java.util.Collections.synchronizedMap(
+        object : java.util.LinkedHashMap<Long, List<String>>(32, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<Long, List<String>>?): Boolean = size > 40
+        }
+    )
+
+    // On-device Shorten Card (Copy) state
+    data class ShortenCardState(
+        val isRunning: Boolean = false,
+        val progressLabel: String? = null,
+        val progressFraction: Float = 0f,
+        val errorMessage: String? = null,
+        val preview: ShortenedCardPreview? = null
+    )
+
+    private val _shortenCardState = MutableStateFlow(ShortenCardState())
+    val shortenCardState: StateFlow<ShortenCardState> = _shortenCardState.asStateFlow()
+    private var shortenCardJob: Job? = null
+
     // Persistent AI Chat History State
     private val _activeAiSessionId = MutableStateFlow(settingsStore.loadActiveAiChatSessionId())
     val activeAiSessionId: StateFlow<String?> = _activeAiSessionId.asStateFlow()
@@ -436,8 +472,55 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
     private val _characterChatLoadingEngine = MutableStateFlow(false)
     val characterChatLoadingEngine: StateFlow<Boolean> = _characterChatLoadingEngine.asStateFlow()
 
+    private val characterLiveStatsBySession = java.util.Collections.synchronizedMap(
+        object : java.util.LinkedHashMap<String, LiveTokenStats>(24, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, LiveTokenStats>?): Boolean = size > 48
+        }
+    )
+    private var generatingSessionId: String? = null
+
     private val _characterLiveStats = MutableStateFlow(LiveTokenStats())
     val characterLiveStats: StateFlow<LiveTokenStats> = _characterLiveStats.asStateFlow()
+
+    private fun getSessionLiveStats(sessionId: String?): LiveTokenStats =
+        if (sessionId.isNullOrBlank()) LiveTokenStats() else (characterLiveStatsBySession[sessionId] ?: LiveTokenStats())
+
+    private fun setSessionLiveStats(sessionId: String?, stats: LiveTokenStats) {
+        if (!sessionId.isNullOrBlank()) {
+            characterLiveStatsBySession[sessionId] = stats
+        }
+        if (sessionId != null && _activeSessionId.value == sessionId) {
+            _characterLiveStats.value = stats
+        }
+    }
+
+    private fun updateSessionLiveStats(sessionId: String?, transform: (LiveTokenStats) -> LiveTokenStats) {
+        if (sessionId.isNullOrBlank()) return
+        val next = transform(characterLiveStatsBySession[sessionId] ?: LiveTokenStats())
+        characterLiveStatsBySession[sessionId] = next
+        if (_activeSessionId.value == sessionId) {
+            _characterLiveStats.value = next
+        }
+    }
+
+    private fun restoreCharacterLiveStats(sessionId: String?, messages: List<CharacterMessageEntity> = emptyList()) {
+        val existing = if (sessionId.isNullOrBlank()) null else characterLiveStatsBySession[sessionId]
+        val resolved = existing ?: messages.lastOrNull {
+            it.role == "assistant" && !it.isError && (it.decodeTps != null || it.ttftMs != null || it.tokenCount != null)
+        }?.let { last ->
+            LiveTokenStats(
+                lastDecodeTps = last.decodeTps,
+                lastGeneratedTokens = last.tokenCount ?: 0,
+                lastTtftMs = last.ttftMs
+            )
+        } ?: LiveTokenStats()
+        if (!sessionId.isNullOrBlank() && existing == null && (resolved.lastDecodeTps != null || resolved.lastTtftMs != null || resolved.lastGeneratedTokens > 0)) {
+            characterLiveStatsBySession[sessionId] = resolved
+        }
+        if (sessionId == null || _activeSessionId.value == sessionId) {
+            _characterLiveStats.value = resolved
+        }
+    }
 
     // Multimodal Attachments (AI Chat & opt-in Character Cards)
     private val _chatPendingAttachments = MutableStateFlow<List<ChatAttachment>>(emptyList())
@@ -1839,13 +1922,99 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
 
         try {
             if (useWebSearch) {
-                val searchBudget = (config.maxContextTokens * 0.20).toInt().coerceIn(480, 920)
-                val bundle = MicroWebSearch.search(prompt, tokenBudget = searchBudget)
+                val searchCfg = _searchSmartSettings.value
+                val targetBudget = searchCfg.safeTokenBudget
+                val rawBudget = searchCfg.effectiveRawPoolBudget
+                val resolvedQuery = MicroWebSearch.resolveFollowUpQuery(prompt, priorHistory)
+                val bundle = MicroWebSearch.search(
+                    rawPrompt = resolvedQuery,
+                    tokenBudget = rawBudget,
+                    deepPageFetch = searchCfg.deepPageFetchEnabled,
+                    useReaderFallback = searchCfg.readerFallbackEnabled
+                )
+                val combinedDiagnostics = bundle.diagnostics
                 if (bundle.hasEvidence) {
                     sources = bundle.sources
-                    evidencePrefix = bundle.contextBlock
-                    statusNote = "Web • ${bundle.sources.size} src • ${bundle.estimatedTokens} tok"
+                    var finalBlock = bundle.contextBlock
+                    var finalTokens = bundle.estimatedTokens
+                    var condensedNote: String? = null
+
+                    val condenseThreshold = (targetBudget * 1.15f).toInt()
+                    if (searchCfg.smartCondenseEnabled && bundle.estimatedTokens > condenseThreshold) {
+                        _chatMessages.update { list ->
+                            list.map { m ->
+                                if (m.id == targetAssistantId) {
+                                    m.copy(sources = sources, statusNote = "Condensing ${bundle.estimatedTokens}t web pool…")
+                                } else m
+                            }
+                        }
+                        val condensedRaw = runCatching {
+                            runner.condenseTextWithModel(
+                                modelPath = ready.localPath,
+                                backendMode = backend,
+                                config = config,
+                                systemInstruction = ContextCondenser.buildWebCondenseSystemPrompt(targetBudget),
+                                userContent = ContextCondenser.buildWebCondenseUserPrompt(
+                                    userQuestion = prompt,
+                                    todayLabel = bundle.todayLabel,
+                                    rawEvidenceBlock = bundle.contextBlock,
+                                    targetTokens = targetBudget
+                                ),
+                                maxOutputTokens = (targetBudget + 48).coerceIn(192, 1200),
+                                temperature = 0.05f
+                            )
+                        }.getOrNull()
+                        val validated = condensedRaw?.let { raw ->
+                            ContextCondenser.finalizeCondensedWebEvidence(
+                                rawModelOutput = raw,
+                                query = bundle.query,
+                                todayLabel = bundle.todayLabel,
+                                sources = bundle.sources,
+                                rawTokens = bundle.estimatedTokens
+                            )
+                        }
+                        if (validated != null) {
+                            finalBlock = validated
+                            finalTokens = AlternativeSwipeCodec.estimateTokens(validated)
+                            condensedNote = "Web • ${bundle.sources.size} src • ${bundle.estimatedTokens}→${finalTokens} tok"
+                        } else {
+                            // Graceful fallback: clip cleanly down to targetBudget without losing citations
+                            val fallback = MicroWebSearch.distillHits(
+                                query = resolvedQuery,
+                                hits = bundle.sources.map { ref ->
+                                    MicroWebSearch.RawSearchHit(
+                                        title = ref.title,
+                                        url = ref.url,
+                                        snippet = ref.snippet
+                                    )
+                                },
+                                tokenBudget = targetBudget
+                            )
+                            if (fallback.hasEvidence) {
+                                sources = fallback.sources
+                                finalBlock = fallback.contextBlock
+                                finalTokens = fallback.estimatedTokens
+                            }
+                        }
+                    }
+
+                    if (combinedDiagnostics.isNotEmpty()) {
+                        deepFetchDiagnosticsByMsgId[targetAssistantId] = combinedDiagnostics
+                    }
+                    evidencePrefix = finalBlock
+                    val pageHint = when {
+                        bundle.deepPagesAttempted > 0 && bundle.deepPagesFetched > 0 ->
+                            " • ${bundle.deepPagesFetched}/${bundle.deepPagesAttempted} pages"
+                        bundle.deepPagesAttempted > 0 ->
+                            " • 0/${bundle.deepPagesAttempted} pages (headlines)"
+                        else -> ""
+                    }
+                    statusNote = condensedNote?.let { "$it$pageHint" }
+                        ?: "Web • ${sources.size} src$pageHint • $finalTokens tok"
                 } else {
+                    if (combinedDiagnostics.isNotEmpty()) {
+                        deepFetchDiagnosticsByMsgId[targetAssistantId] = combinedDiagnostics
+                    }
                     val reason = bundle.errorMessage?.takeIf { it.isNotBlank() } ?: "no results"
                     statusNote = "Web • $reason"
                 }
@@ -2134,13 +2303,18 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
 
     fun openCharacterChat(characterId: String) {
         _activeCharacterId.value = characterId
+        _activeSessionId.value = null
         _characterChatDraft.value = ""
         _characterPendingAttachments.value = emptyList()
+        _characterLiveStats.value = LiveTokenStats()
         viewModelScope.launch {
             val sessionId = ensureActiveSession(characterId)
-            _activeSessionId.value = sessionId
             val card = repository.getCharacterById(characterId)
             val msgs = repository.getSessionMessages(characterId, sessionId)
+            if (_activeCharacterId.value == characterId) {
+                _activeSessionId.value = sessionId
+                restoreCharacterLiveStats(sessionId, msgs)
+            }
             if (msgs.isEmpty() && card != null && _generatingCharacterId.value != characterId) {
                 buildGreetingEntity(card, sessionId)?.let { repository.addCharacterMessage(it) }
             }
@@ -2156,6 +2330,7 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
         _activeCharacterId.value = null
         _activeSessionId.value = null
         _characterPendingAttachments.value = emptyList()
+        _characterLiveStats.value = LiveTokenStats()
     }
 
     fun createNewCharacterSession(characterId: String, title: String? = null, onCreated: (String) -> Unit = {}) {
@@ -2177,10 +2352,11 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
             )
             buildGreetingEntity(card, newSessionId)?.let { repository.addCharacterMessage(it) }
             repository.setCharacterActiveSession(characterId, newSessionId)
+            characterLiveStatsBySession[newSessionId] = LiveTokenStats()
             if (_activeCharacterId.value == characterId) {
                 _activeSessionId.value = newSessionId
+                _characterLiveStats.value = LiveTokenStats()
             }
-            _characterLiveStats.value = LiveTokenStats()
             runner.resetConversationOnly()
             _isEngineWarm.value = runner.isEngineWarm()
             onCreated(newSessionId)
@@ -2193,10 +2369,11 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
         }
         viewModelScope.launch {
             repository.setCharacterActiveSession(characterId, sessionId)
+            val msgs = repository.getSessionMessages(characterId, sessionId)
             if (_activeCharacterId.value == characterId) {
                 _activeSessionId.value = sessionId
+                restoreCharacterLiveStats(sessionId, msgs)
             }
-            _characterLiveStats.value = LiveTokenStats()
             runner.resetConversationOnly()
             _isEngineWarm.value = runner.isEngineWarm()
         }
@@ -2221,6 +2398,7 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
         }
         viewModelScope.launch {
             repository.deleteSession(sessionId)
+            characterLiveStatsBySession.remove(sessionId)
             val remaining = repository.getSessionsForCharacter(characterId)
             if (remaining.isEmpty()) {
                 val card = repository.getCharacterById(characterId)
@@ -2241,12 +2419,15 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
                 repository.setCharacterActiveSession(characterId, freshId)
                 if (_activeCharacterId.value == characterId) {
                     _activeSessionId.value = freshId
+                    _characterLiveStats.value = LiveTokenStats()
                 }
             } else if (_activeSessionId.value == sessionId) {
                 val nextId = remaining.first().id
+                val nextMsgs = repository.getSessionMessages(characterId, nextId)
                 repository.setCharacterActiveSession(characterId, nextId)
                 if (_activeCharacterId.value == characterId) {
                     _activeSessionId.value = nextId
+                    restoreCharacterLiveStats(nextId, nextMsgs)
                 }
             }
             runner.resetConversationOnly()
@@ -2339,9 +2520,12 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
     fun stopCharacterChat() {
         activeCharacterChatJob?.cancel()
         activeCharacterChatJob = null
+        val genSid = generatingSessionId
+        generatingSessionId = null
         _generatingCharacterId.value = null
         _isCharacterChatStreaming.value = false
         _characterChatLoadingEngine.value = false
+        updateSessionLiveStats(genSid) { it.copy(liveDecodeTps = null) }
         _characterLiveStats.update { it.copy(liveDecodeTps = null) }
     }
 
@@ -2450,6 +2634,200 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
             withContext(Dispatchers.IO) {
                 CharacterCardCodec.deleteAvatar(card.avatarPath)
             }
+        }
+    }
+
+    fun resetShortenCardState() {
+        shortenCardJob?.cancel()
+        shortenCardJob = null
+        _shortenCardState.value = ShortenCardState()
+    }
+
+    fun cancelShortenCard() {
+        shortenCardJob?.cancel()
+        shortenCardJob = null
+        _shortenCardState.update { it.copy(isRunning = false, progressLabel = null, progressFraction = 0f) }
+    }
+
+    fun startShortenCard(
+        card: CharacterCardEntity,
+        level: CondenseLevel,
+        includeGreetingAndExamples: Boolean
+    ) {
+        val ready = _modelState.value as? ModelImportState.Ready
+        if (ready == null) {
+            _shortenCardState.value = ShortenCardState(
+                errorMessage = "Load a local model first in Chat to shorten character cards."
+            )
+            return
+        }
+        val plan = ContextCondenser.buildCardShortenPlan(card, includeGreetingAndExamples)
+        if (plan.isEmpty()) {
+            _shortenCardState.value = ShortenCardState(
+                errorMessage = "All selected sections are already compact (< ${ContextCondenser.MIN_CARD_FIELD_TOKENS} tokens)."
+            )
+            return
+        }
+
+        // Pause concurrent generation so the warm LiteRT-LM engine mutex is immediately free
+        cancelInference()
+        stopGpuAutoTune()
+        stopCpuAutoTune()
+        stopChat()
+        stopCharacterChat()
+
+        shortenCardJob?.cancel()
+        shortenCardJob = viewModelScope.launch {
+            val config = _tuningConfig.value
+            val backend = _chatBackend.value
+            val userName = _userPersonaName.value
+            val maxChunkChars = ContextCondenser.computeSafeChunkChars(config.maxContextTokens)
+            val updatedFields = linkedMapOf<CardCondenseField, String>()
+            val deltas = mutableListOf<CardFieldDelta>()
+            val (beforeDef, beforeGreet) = CharacterFolderScanner.estimateCardTokens(card, userName)
+            val beforeTotal = beforeDef + beforeGreet
+
+            _shortenCardState.value = ShortenCardState(
+                isRunning = true,
+                progressLabel = "Preparing ${plan.size} section(s)…",
+                progressFraction = 0.05f
+            )
+
+            try {
+                for ((idx, item) in plan.withIndex()) {
+                    coroutineContext.ensureActive()
+                    val stepBase = idx.toFloat() / plan.size.toFloat()
+                    val stepSpan = 1f / plan.size.toFloat()
+                    _shortenCardState.update {
+                        it.copy(
+                            progressLabel = "Shortening ${item.field.label} (${idx + 1}/${plan.size})…",
+                            progressFraction = (stepBase + stepSpan * 0.15f).coerceIn(0.05f, 0.96f)
+                        )
+                    }
+
+                    val chunks = ContextCondenser.chunkLongText(item.originalText, maxChunkChars)
+                    val macros = ContextCondenser.detectMacros(item.originalText)
+                    val sysPrompt = ContextCondenser.buildCardCondenseSystemPrompt(
+                        field = item.field,
+                        level = level,
+                        keepMacros = macros
+                    )
+
+                    val condensedParts = mutableListOf<String>()
+                    for ((cIdx, chunkText) in chunks.withIndex()) {
+                        coroutineContext.ensureActive()
+                        val chunkTokens = AlternativeSwipeCodec.estimateTokens(chunkText)
+                        val targetTokens = ContextCondenser.computeTargetTokens(chunkTokens, level)
+                        if (chunks.size > 1) {
+                            _shortenCardState.update {
+                                it.copy(
+                                    progressLabel = "Shortening ${item.field.label} part ${cIdx + 1}/${chunks.size}…",
+                                    progressFraction = (stepBase + stepSpan * (0.2f + 0.7f * (cIdx.toFloat() / chunks.size))).coerceIn(0.05f, 0.96f)
+                                )
+                            }
+                        }
+                        val rawOut = runner.condenseTextWithModel(
+                            modelPath = ready.localPath,
+                            backendMode = backend,
+                            config = config,
+                            systemInstruction = sysPrompt,
+                            userContent = ContextCondenser.buildCardFieldUserPrompt(
+                                field = item.field,
+                                text = chunkText,
+                                targetTokens = targetTokens
+                            ),
+                            maxOutputTokens = (targetTokens + 80).coerceIn(96, 1200),
+                            temperature = 0.10f
+                        )
+                        val cleaned = ContextCondenser.sanitizeCondensedOutput(rawOut)
+                        condensedParts.add(cleaned.ifEmpty { chunkText })
+                    }
+
+                    val candidateText = condensedParts.joinToString("\n\n").trim()
+                    val accepted = ContextCondenser.shouldAcceptCondensedField(item.originalText, candidateText)
+                    if (accepted) {
+                        updatedFields[item.field] = candidateText
+                        deltas.add(
+                            CardFieldDelta(
+                                field = item.field,
+                                originalTokens = item.originalTokens,
+                                newTokens = AlternativeSwipeCodec.estimateTokens(candidateText),
+                                replaced = true
+                            )
+                        )
+                    } else {
+                        deltas.add(
+                            CardFieldDelta(
+                                field = item.field,
+                                originalTokens = item.originalTokens,
+                                newTokens = item.originalTokens,
+                                replaced = false
+                            )
+                        )
+                    }
+                }
+
+                val draftCopy = ContextCondenser.buildShortenedCardCopy(
+                    original = card,
+                    updatedFields = updatedFields,
+                    beforeTokens = beforeTotal,
+                    afterTokens = beforeTotal
+                )
+                val (afterDef, afterGreet) = CharacterFolderScanner.estimateCardTokens(draftCopy, userName)
+                val afterTotal = afterDef + afterGreet
+                val finalCopy = ContextCondenser.buildShortenedCardCopy(
+                    original = card,
+                    updatedFields = updatedFields,
+                    newId = draftCopy.id,
+                    newAvatarPath = card.avatarPath,
+                    beforeTokens = beforeTotal,
+                    afterTokens = afterTotal
+                )
+
+                _shortenCardState.value = ShortenCardState(
+                    isRunning = false,
+                    progressFraction = 1f,
+                    preview = ShortenedCardPreview(
+                        originalCard = card,
+                        shortenedCard = finalCopy,
+                        level = level,
+                        beforeTokens = beforeTotal,
+                        afterTokens = afterTotal,
+                        fieldDeltas = deltas
+                    )
+                )
+            } catch (ce: CancellationException) {
+                throw ce
+            } catch (t: Throwable) {
+                _shortenCardState.value = ShortenCardState(
+                    isRunning = false,
+                    errorMessage = t.localizedMessage ?: "Failed to shorten card with local model."
+                )
+            }
+        }
+    }
+
+    fun saveShortenedCardCopy(
+        preview: ShortenedCardPreview,
+        onSaved: (CharacterCardEntity) -> Unit = {}
+    ) {
+        viewModelScope.launch {
+            val newId = UUID.randomUUID().toString()
+            val copiedAvatar = withContext(Dispatchers.IO) {
+                CharacterCardCodec.copyAvatarFile(getApplication(), preview.originalCard.avatarPath, newId)
+            }
+            val now = System.currentTimeMillis()
+            val toSave = preview.shortenedCard.copy(
+                id = newId,
+                avatarPath = copiedAvatar,
+                activeSessionId = null,
+                createdAtMs = now,
+                updatedAtMs = now,
+                lastChattedAtMs = 0L
+            )
+            repository.saveCharacter(toSave)
+            _shortenCardState.value = ShortenCardState()
+            onSaved(toSave)
         }
     }
 
@@ -2601,7 +2979,8 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
                     val payload = ChatHistoryExporter.encodeAiChat(
                         session = session,
                         messages = messages,
-                        format = format
+                        format = format,
+                        deepFetchDiagnostics = deepFetchDiagnosticsByMsgId.toMap()
                     )
                     getApplication<Application>().contentResolver.openOutputStream(uri)?.use { os ->
                         os.write(payload.toByteArray(Charsets.UTF_8))
@@ -2626,7 +3005,10 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
                 buildGreetingEntity(card, sessionId)?.let { repository.addCharacterMessage(it) }
             }
             repository.touchSession(sessionId)
-            _characterLiveStats.value = LiveTokenStats()
+            characterLiveStatsBySession.remove(sessionId)
+            if (_activeSessionId.value == sessionId) {
+                _characterLiveStats.value = LiveTokenStats()
+            }
             runner.resetConversationOnly()
             _isEngineWarm.value = runner.isEngineWarm()
         }
@@ -2725,7 +3107,7 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
         _generatingCharacterId.value = characterId
         _isCharacterChatStreaming.value = true
         _characterChatLoadingEngine.value = false
-        _characterLiveStats.update { it.copy(liveDecodeTps = null, lastGeneratedTokens = 0) }
+        updateSessionLiveStats(_activeSessionId.value) { it.copy(liveDecodeTps = null, lastGeneratedTokens = 0) }
 
         activeCharacterChatJob = viewModelScope.launch {
             val sessionId = _activeSessionId.value ?: ensureActiveSession(characterId).also {
@@ -2826,7 +3208,7 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
         _generatingCharacterId.value = characterId
         _isCharacterChatStreaming.value = true
         _characterChatLoadingEngine.value = false
-        _characterLiveStats.update { it.copy(liveDecodeTps = null, lastGeneratedTokens = 0) }
+        updateSessionLiveStats(_activeSessionId.value) { it.copy(liveDecodeTps = null, lastGeneratedTokens = 0) }
 
         activeCharacterChatJob = viewModelScope.launch {
             val sessionId = _activeSessionId.value ?: ensureActiveSession(characterId)
@@ -2933,7 +3315,7 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
         _generatingCharacterId.value = characterId
         _isCharacterChatStreaming.value = true
         _characterChatLoadingEngine.value = false
-        _characterLiveStats.update { it.copy(liveDecodeTps = null, lastGeneratedTokens = 0) }
+        updateSessionLiveStats(_activeSessionId.value) { it.copy(liveDecodeTps = null, lastGeneratedTokens = 0) }
 
         activeCharacterChatJob = viewModelScope.launch {
             val sessionId = _activeSessionId.value ?: ensureActiveSession(characterId)
@@ -3080,6 +3462,7 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
             }
         }
 
+        generatingSessionId = sessionId
         try {
             // Immediately show active swipe index while loading
             persistSnapshot(++writeSeq, basePrefixText, null, null, null, null)
@@ -3098,7 +3481,9 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
                 ephemeralSuffix = depthZeroCue,
                 attachments = attachments
             ) { update ->
-                _characterChatLoadingEngine.value = update.isLoadingEngine
+                if (_activeSessionId.value == sessionId) {
+                    _characterChatLoadingEngine.value = update.isLoadingEngine
+                }
                 latestText = if (basePrefixText.isNotEmpty()) basePrefixText + update.textSoFar else update.textSoFar
                 if (update.thinkingSoFar.isNotBlank()) latestThinking = update.thinkingSoFar
                 latestDecode = update.decodeTps ?: latestDecode
@@ -3107,8 +3492,9 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
                 val estTokens = update.generatedTokens.takeIf { it > 0 }
                     ?: AlternativeSwipeCodec.estimateTokens(latestText).takeIf { it > 0 }
                 latestTokCount = estTokens ?: latestTokCount
-                val nextCharCtxTokens = update.nativeContextTokens ?: update.promptTokens.coerceAtLeast(_characterLiveStats.value.promptTokens)
-                val nextCharDecodeTps = latestDecode ?: _characterLiveStats.value.lastDecodeTps
+                val prevSessionStats = getSessionLiveStats(sessionId)
+                val nextCharCtxTokens = update.nativeContextTokens ?: update.promptTokens.coerceAtLeast(prevSessionStats.promptTokens)
+                val nextCharDecodeTps = latestDecode ?: prevSessionStats.lastDecodeTps
                 val charBwGbps = nextCharDecodeTps?.takeIf { it > 0.0 }?.let { tps ->
                     BandwidthMetrics.analyze(
                         decodeTps = tps,
@@ -3118,20 +3504,23 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
                         swapMb = update.swapMb
                     ).achievedGbps
                 }
-                _characterLiveStats.value = LiveTokenStats(
-                    liveDecodeTps = if (!update.done) update.decodeTps else null,
-                    lastDecodeTps = nextCharDecodeTps,
-                    lastGeneratedTokens = latestTokCount ?: 0,
-                    lastTtftMs = latestTtft ?: _characterLiveStats.value.lastTtftMs,
-                    promptTokens = nextCharCtxTokens,
-                    shiftedTurnCount = update.shiftedTurnCount,
-                    keptPrefixTokens = update.keptPrefixTokens,
-                    didReuseShiftAnchor = update.didReuseShiftAnchor,
-                    didCloneCheckpoint = update.didCloneCheckpoint,
-                    achievedBandwidthGbps = charBwGbps,
-                    nativeContextTokens = update.nativeContextTokens ?: _characterLiveStats.value.nativeContextTokens,
-                    majorFaultDelta = if (update.done) update.majorFaultDelta else _characterLiveStats.value.majorFaultDelta,
-                    swapMb = if (update.done) update.swapMb else _characterLiveStats.value.swapMb
+                setSessionLiveStats(
+                    sessionId,
+                    LiveTokenStats(
+                        liveDecodeTps = if (!update.done) update.decodeTps else null,
+                        lastDecodeTps = nextCharDecodeTps,
+                        lastGeneratedTokens = latestTokCount ?: 0,
+                        lastTtftMs = latestTtft ?: prevSessionStats.lastTtftMs,
+                        promptTokens = nextCharCtxTokens,
+                        shiftedTurnCount = update.shiftedTurnCount,
+                        keptPrefixTokens = update.keptPrefixTokens,
+                        didReuseShiftAnchor = update.didReuseShiftAnchor,
+                        didCloneCheckpoint = update.didCloneCheckpoint,
+                        achievedBandwidthGbps = charBwGbps,
+                        nativeContextTokens = update.nativeContextTokens ?: prevSessionStats.nativeContextTokens,
+                        majorFaultDelta = if (update.done) update.majorFaultDelta else prevSessionStats.majorFaultDelta,
+                        swapMb = if (update.done) update.swapMb else prevSessionStats.swapMb
+                    )
                 )
                 val nowNs = System.nanoTime()
                 val shouldFlush = update.done || (nowNs - lastPersistNs) >= 100_000_000L
@@ -3166,7 +3555,10 @@ class EdgeTuneViewModel(application: Application) : AndroidViewModel(application
             )
         } finally {
             _isEngineWarm.value = runner.isEngineWarm()
-            _characterLiveStats.update { it.copy(liveDecodeTps = null) }
+            updateSessionLiveStats(sessionId) { it.copy(liveDecodeTps = null) }
+            if (generatingSessionId == sessionId) {
+                generatingSessionId = null
+            }
             if (_generatingCharacterId.value == characterId) {
                 _generatingCharacterId.value = null
                 _isCharacterChatStreaming.value = false
